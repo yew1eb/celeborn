@@ -388,6 +388,10 @@ class NettyRpcEnv(
   }
 
   override def rpcSource(): RpcSource = _rpcSource
+
+  override private[celeborn] def rpcMetricsSnapshot(
+      endpointName: String): Option[RpcMetricsSnapshot] =
+    dispatcher.endpointRpcMetrics(endpointName)
 }
 
 private[celeborn] object NettyRpcEnv extends Logging {
@@ -705,7 +709,12 @@ private[celeborn] class NettyRpcHandler(
     val addr = client.getChannel.remoteAddress().asInstanceOf[InetSocketAddress]
     if (addr != null) {
       val clientAddr = RpcAddress(addr.getHostString, addr.getPort)
-      nettyEnv.removeOutbox(clientAddr)
+      // When a follower master rejected the registration bootstrap, the Outbox's connect task
+      // fails the pending messages with the MasterNotLeaderException, so the caller can follow
+      // the redirect instead of seeing OutboxStoppedException.
+      if (!client.isRejectedByFollower) {
+        nettyEnv.removeOutbox(clientAddr)
+      }
       dispatcher.postToAll(RemoteProcessDisconnected(clientAddr))
       val remoteEnvAddress = remoteAddresses.remove(clientAddr)
       // If the remove RpcEnv listens to some address, we should also  fire a
