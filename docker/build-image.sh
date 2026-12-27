@@ -72,7 +72,18 @@ docker build -t "${IMAGE_TAG}" -f dist/docker/Dockerfile dist/
 # Only build it when make-distribution produced a Spark client shaded jar, which
 # happens when a -Pspark-3.x/-Pspark-4.x profile was passed. If absent, skip
 # gracefully so the Celeborn-only workflow keeps working.
-SPARK_CLIENT_JAR="$(ls dist/spark/celeborn-client-spark-*-shaded_*.jar 2>/dev/null || true)"
+shopt -s nullglob
+SPARK_CLIENT_JARS=(dist/spark/celeborn-client-spark-*-shaded_*.jar)
+shopt -u nullglob
+if [ "${#SPARK_CLIENT_JARS[@]}" -gt 1 ]; then
+  echo "ERROR: multiple Spark client shaded jars found in dist/spark/; refusing to bake more than one into the Spark image:" >&2
+  printf '  %s\n' "${SPARK_CLIENT_JARS[@]}" >&2
+  exit 1
+fi
+SPARK_CLIENT_JAR=""
+if [ "${#SPARK_CLIENT_JARS[@]}" -eq 1 ]; then
+  SPARK_CLIENT_JAR="${SPARK_CLIENT_JARS[0]}"
+fi
 
 if [ -n "${SPARK_CLIENT_JAR}" ]; then
   echo "==> Found Spark client jar: $(basename "${SPARK_CLIENT_JAR}")"
@@ -91,6 +102,9 @@ if [ -n "${SPARK_CLIENT_JAR}" ]; then
     esac
   fi
   # Copy into the Spark image build context (excluded from git via .gitignore).
+  # Remove stale shaded jars first (e.g. an old Spark 3 jar) so Dockerfile's wildcard COPY
+  # cannot put two shaded clients into /opt/spark/jars.
+  rm -f docker/spark/celeborn-client-spark-*-shaded_*.jar
   cp "${SPARK_CLIENT_JAR}" docker/spark/
   echo "==> Building Spark docker image ${SPARK_IMAGE_TAG} (base apache/spark:${BASE_SPARK_IMAGE_TAG}) ..."
   docker build -t "${SPARK_IMAGE_TAG}" \

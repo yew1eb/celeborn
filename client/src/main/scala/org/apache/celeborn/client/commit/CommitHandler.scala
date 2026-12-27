@@ -250,6 +250,7 @@ abstract class CommitHandler(
 
     def retryCommitFiles(status: CommitFutureWithStatus, currentTime: Long): Unit = {
       status.retriedTimes = status.retriedTimes + 1
+      shuffleCommittedInfo.commitRetryTimes.increment()
       status.startTime = currentTime
       val mockFailure = status.message.mockFailure && (status.retriedTimes < maxRetries)
       val msg =

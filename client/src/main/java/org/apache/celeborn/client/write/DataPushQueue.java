@@ -154,8 +154,12 @@ public class DataPushQueue {
       }
       try {
         // Reaching here means no available tasks can be pushed to any worker, wait for a while
+        long stallStartNanos = System.nanoTime();
         Thread.sleep(takeTaskWaitIntervalMs);
         workerWaitAttempts.values().forEach(AtomicInteger::incrementAndGet);
+        if (!workingQueue.isEmpty()) {
+          pushState.addQueueStallTimeNanos(System.nanoTime() - stallStartNanos);
+        }
       } catch (InterruptedException ie) {
         logger.info("Thread interrupted while waiting push task.");
         throw ie;

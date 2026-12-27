@@ -27,4 +27,20 @@ public interface ShuffleCommitListener {
       int minEpoch,
       int maxEpoch,
       boolean dataLost);
+
+  /**
+   * Extended callback carrying detailed commit stats. LifecycleManager invokes this method once per
+   * commit; its default implementation delegates to the legacy seven-argument method so existing
+   * listeners keep receiving exactly one callback with unchanged semantics.
+   */
+  default void onShuffleCommitDetail(ShuffleCommitDetail detail) {
+    onShuffleCommitted(
+        detail.getShuffleId(),
+        detail.getCommitFilesTimeMs(),
+        detail.getLargeFileCount(),
+        detail.getLargeFileBytes(),
+        detail.getMinEpoch(),
+        detail.getMaxEpoch(),
+        detail.isDataLost());
+  }
 }

@@ -26,4 +26,13 @@ private[celeborn] case class CelebornShuffleCommitEvent(
     files: Option[java.lang.Long] = None,
     bytes: Option[java.lang.Long] = None,
     minEpoch: Option[Int] = None,
-    maxEpoch: Option[Int] = None) extends SparkListenerEvent
+    maxEpoch: Option[Int] = None,
+    appShuffleId: Option[Int] = None,
+    primaryFiles: Option[java.lang.Long] = None,
+    replicaFiles: Option[java.lang.Long] = None,
+    failedPrimaryFiles: Option[java.lang.Long] = None,
+    failedReplicaFiles: Option[java.lang.Long] = None,
+    commitRetryTimes: Option[java.lang.Long] = None,
+    failedWorkers: Option[Int] = None,
+    partitionSizeThresholdBytes: Option[java.lang.Long] = None,
+    storageTypeCounts: Map[String, Long] = Map.empty) extends SparkListenerEvent

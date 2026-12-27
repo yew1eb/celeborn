@@ -1065,6 +1065,7 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   // //////////////////////////////////////////////////////
   def clientFetchTimeoutMs: Long = get(CLIENT_FETCH_TIMEOUT)
   def clientFetchPollChunkWaitTime: Long = get(CLIENT_FETCH_POLL_CHUNK_WAIT_TIME)
+  def clientFetchSlowChunkThresholdMs: Long = get(CLIENT_FETCH_SLOW_CHUNK_THRESHOLD)
   def clientFetchBufferSize: Int = get(CLIENT_FETCH_BUFFER_SIZE).toInt
   def clientFetchMaxReqsInFlight: Int = get(CLIENT_FETCH_MAX_REQS_IN_FLIGHT)
   def isPartitionReaderCheckpointEnabled: Boolean =
@@ -1148,6 +1149,8 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     }
   def clientPushLimitInFlightSleepDeltaMs: Long = get(CLIENT_PUSH_LIMIT_IN_FLIGHT_SLEEP_INTERVAL)
   def clientPushTakeTaskWaitIntervalMs: Long = get(CLIENT_PUSH_TAKE_TASK_WAIT_INTERVAL)
+  def clientPushSlowPushThresholdMs: Long = get(CLIENT_PUSH_SLOW_PUSH_THRESHOLD)
+  def clientSparkUIEnabled: Boolean = get(CLIENT_SPARK_UI_ENABLED)
   def clientPushTakeTaskMaxWaitAttempts: Int = get(CLIENT_PUSH_TAKE_TASK_MAX_WAIT_ATTEMPTS)
   def clientPushSendBufferPoolExpireTimeout: Long = get(CLIENT_PUSH_SENDBUFFERPOOL_EXPIRETIMEOUT)
   def clientPushSendBufferPoolExpireCheckInterval: Long =
@@ -5319,6 +5322,27 @@ object CelebornConf extends Logging {
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefaultString("50ms")
 
+  val CLIENT_PUSH_SLOW_PUSH_THRESHOLD: ConfigEntry[Long] =
+    buildConf("celeborn.client.push.slowPush.threshold")
+      .categories("client")
+      .version("1.0.0")
+      .doc("Threshold for counting a successful push as a slow push in extended Spark UI write metrics.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "Value must be positive!")
+      .createWithDefaultString("5s")
+
+  val CLIENT_SPARK_UI_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.client.spark.ui.enabled")
+      .categories("client")
+      .version("1.0.0")
+      .doc("Whether to collect and report extended Celeborn Spark UI performance metrics (write/read timing " +
+        "breakdowns and per-worker push/fetch cost and RTT stats). Requires CelebornPlugin in spark.plugins to take " +
+        "effect; this switch only gates extended performance metrics and does not disable core sections such as " +
+        "Registered Shuffles, Revives, Commit Infos or Workers & Slots. When no consumer is registered on the driver " +
+        "LifecycleManager, executor read-metric reporting stops itself automatically.")
+      .booleanConf
+      .createWithDefault(true)
+
   val CLIENT_PUSH_TAKE_TASK_MAX_WAIT_ATTEMPTS: ConfigEntry[Int] =
     buildConf("celeborn.client.push.takeTaskMaxWaitAttempts")
       .categories("client")
@@ -5365,6 +5389,15 @@ object CelebornConf extends Logging {
       .version("1.0.0")
       .booleanConf
       .createWithDefault(true)
+
+  val CLIENT_FETCH_SLOW_CHUNK_THRESHOLD: ConfigEntry[Long] =
+    buildConf("celeborn.client.fetch.slowChunk.threshold")
+      .categories("client")
+      .version("1.0.0")
+      .doc("Threshold for counting a fetched worker chunk as a slow chunk in extended Spark UI read metrics.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "Value must be positive!")
+      .createWithDefaultString("1s")
 
   val CLIENT_FETCH_TIMEOUT: ConfigEntry[Long] =
     buildConf("celeborn.client.fetch.timeout")

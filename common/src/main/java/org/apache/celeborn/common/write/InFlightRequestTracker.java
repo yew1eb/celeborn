@@ -154,7 +154,12 @@ public class InFlightRequestTracker {
           if (pushState.exception.get() != null) {
             throw pushState.exception.get();
           }
-          Thread.sleep(delta);
+          long sleepStart = System.nanoTime();
+          try {
+            Thread.sleep(delta);
+          } finally {
+            pushState.addInflightWaitTimeNanos(System.nanoTime() - sleepStart);
+          }
           times--;
         }
       }
@@ -219,7 +224,12 @@ public class InFlightRequestTracker {
           if (pushState.exception.get() != null) {
             throw pushState.exception.get();
           }
-          Thread.sleep(delta);
+          long sleepStart = System.nanoTime();
+          try {
+            Thread.sleep(delta);
+          } finally {
+            pushState.addDrainWaitTimeNanos(System.nanoTime() - sleepStart);
+          }
           times--;
         }
       }

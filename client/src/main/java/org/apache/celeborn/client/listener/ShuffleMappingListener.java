@@ -22,6 +22,19 @@ public interface ShuffleMappingListener {
   void onShuffleMapped(
       int appShuffleId, String appShuffleIdentifier, int shuffleId, FetchStatus status);
 
+  /**
+   * Variant carrying the reason behind a mapping change (e.g. normal unregister vs fetch failure).
+   * Defaults to the legacy four-argument callback so existing implementations stay compatible.
+   */
+  default void onShuffleMapped(
+      int appShuffleId,
+      String appShuffleIdentifier,
+      int shuffleId,
+      FetchStatus status,
+      String reason) {
+    onShuffleMapped(appShuffleId, appShuffleIdentifier, shuffleId, status);
+  }
+
   default void onReducerFileGroupResponse(int appShuffleId, int shuffleId, FetchStatus status) {
     onShuffleMapped(appShuffleId, "", shuffleId, status);
   }

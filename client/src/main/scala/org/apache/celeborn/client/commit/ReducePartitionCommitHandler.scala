@@ -239,7 +239,8 @@ class ReducePartitionCommitHandler(
           commitFilesTimeMs,
           shuffleCommittedInfo,
           commitResult.primaryPartitionLocationMap.values(),
-          dataLost)
+          dataLost,
+          commitResult.commitFilesFailedWorkers.size())
       }
       true
     } finally {

@@ -211,9 +211,86 @@ object ControlMessages extends Logging {
       serdeVersion: SerdeVersion) extends MasterMessage
 
   // Extensible per-mapper metrics carried by MapperEnd, mirrors PbMapperMetrics.
+  // Keep the two-arg constructor/unapply stable; extended write-path fields live in body vars.
   case class MapperMetrics(
       uncompressedBytesWritten: Long = 0L,
-      compressedBytesWritten: Long = 0L)
+      compressedBytesWritten: Long = 0L) {
+    var serializeTimeNanos: Long = 0L
+    var copyTimeNanos: Long = 0L
+    var queueWaitTimeNanos: Long = 0L
+    var queueStallTimeNanos: Long = 0L
+    var inflightWaitTimeNanos: Long = 0L
+    var drainWaitTimeNanos: Long = 0L
+    var compressTimeNanos: Long = 0L
+    var slowPushCount: Long = 0L
+    var maxPushRttNanos: Long = 0L
+    var pushWorkerStats: util.List[PushWorkerStats] = Collections.emptyList()
+
+    def withSerializeTimeNanos(v: Long): MapperMetrics = { serializeTimeNanos = v; this }
+    def withCopyTimeNanos(v: Long): MapperMetrics = { copyTimeNanos = v; this }
+    def withQueueWaitTimeNanos(v: Long): MapperMetrics = { queueWaitTimeNanos = v; this }
+    def withQueueStallTimeNanos(v: Long): MapperMetrics = { queueStallTimeNanos = v; this }
+    def withInflightWaitTimeNanos(v: Long): MapperMetrics = { inflightWaitTimeNanos = v; this }
+    def withDrainWaitTimeNanos(v: Long): MapperMetrics = { drainWaitTimeNanos = v; this }
+    def withCompressTimeNanos(v: Long): MapperMetrics = { compressTimeNanos = v; this }
+    def withSlowPushCount(v: Long): MapperMetrics = { slowPushCount = v; this }
+    def withMaxPushRttNanos(v: Long): MapperMetrics = { maxPushRttNanos = v; this }
+    def withPushWorkerStats(v: util.List[PushWorkerStats]): MapperMetrics = {
+      pushWorkerStats = if (v == null) Collections.emptyList() else v
+      this
+    }
+  }
+
+  case class PushWorkerStats(
+      workerUniqueId: String = "",
+      pushCount: Long = 0L,
+      pushBytes: Long = 0L,
+      totalPushRttNanos: Long = 0L,
+      failureCount: Long = 0L,
+      lastFailureReason: String = "",
+      primaryCongestedCount: Long = 0L,
+      replicaCongestedCount: Long = 0L)
+
+  case class WorkerFetchDelta(
+      workerUniqueId: String = "",
+      chunkCount: Long = 0L,
+      bytes: Long = 0L,
+      totalRttNanos: Long = 0L,
+      maxRttNanos: Long = 0L)
+
+  case class ShuffleReadDelta(
+      shuffleId: Int = 0,
+      appShuffleId: Int = 0,
+      readBytes: Long = 0L,
+      chunkCount: Long = 0L,
+      chunkWaitTimeNanos: Long = 0L,
+      decompressTimeNanos: Long = 0L,
+      copyTimeNanos: Long = 0L)
+
+  case class ReadTotalsDelta(
+      chunkWaitTimeNanos: Long = 0L,
+      decompressTimeNanos: Long = 0L,
+      copyTimeNanos: Long = 0L,
+      retryCount: Long = 0L,
+      retryWaitTimeNanos: Long = 0L,
+      peerSwitchCount: Long = 0L,
+      excludeAttemptCount: Long = 0L,
+      slowChunkCount: Long = 0L,
+      maxChunkRttNanos: Long = 0L)
+
+  // Batched read metrics sent executor -> driver LifecycleManager (never sent to Master).
+  case class ReportShuffleReadMetrics(
+      senderId: String,
+      seq: Long,
+      totals: ReadTotalsDelta,
+      shuffleDeltas: util.List[ShuffleReadDelta],
+      workerFetchDeltas: util.List[WorkerFetchDelta],
+      serdeVersion: SerdeVersion) extends MasterMessage
+
+  case class ReportShuffleReadMetricsResponse(
+      status: StatusCode,
+      metricsEnabled: Boolean = false,
+      serdeVersion: SerdeVersion) extends MasterMessage
 
   case class MapperEnd(
       shuffleId: Int,
@@ -547,6 +624,60 @@ object ControlMessages extends Logging {
    */
 
   // TODO change message type to GeneratedMessageV3
+  private def toPbMapperMetrics(metrics: MapperMetrics): PbMapperMetrics = {
+    val builder = PbMapperMetrics.newBuilder()
+      .setUncompressedBytesWritten(metrics.uncompressedBytesWritten)
+      .setCompressedBytesWritten(metrics.compressedBytesWritten)
+      .setSerializeTimeNanos(metrics.serializeTimeNanos)
+      .setCopyTimeNanos(metrics.copyTimeNanos)
+      .setQueueWaitTimeNanos(metrics.queueWaitTimeNanos)
+      .setQueueStallTimeNanos(metrics.queueStallTimeNanos)
+      .setInflightWaitTimeNanos(metrics.inflightWaitTimeNanos)
+      .setDrainWaitTimeNanos(metrics.drainWaitTimeNanos)
+      .setCompressTimeNanos(metrics.compressTimeNanos)
+      .setSlowPushCount(metrics.slowPushCount)
+      .setMaxPushRttNanos(metrics.maxPushRttNanos)
+    if (metrics.pushWorkerStats != null) {
+      metrics.pushWorkerStats.asScala.foreach { s =>
+        builder.addPushWorkerStats(PbPushWorkerStats.newBuilder()
+          .setWorkerUniqueId(s.workerUniqueId)
+          .setPushCount(s.pushCount)
+          .setPushBytes(s.pushBytes)
+          .setTotalPushRttNanos(s.totalPushRttNanos)
+          .setFailureCount(s.failureCount)
+          .setLastFailureReason(if (s.lastFailureReason == null) "" else s.lastFailureReason)
+          .setPrimaryCongestedCount(s.primaryCongestedCount)
+          .setReplicaCongestedCount(s.replicaCongestedCount))
+      }
+    }
+    builder.build()
+  }
+
+  private def fromPbMapperMetrics(pb: PbMapperMetrics): MapperMetrics = {
+    val m = MapperMetrics(pb.getUncompressedBytesWritten, pb.getCompressedBytesWritten)
+    m.serializeTimeNanos = pb.getSerializeTimeNanos
+    m.copyTimeNanos = pb.getCopyTimeNanos
+    m.queueWaitTimeNanos = pb.getQueueWaitTimeNanos
+    m.queueStallTimeNanos = pb.getQueueStallTimeNanos
+    m.inflightWaitTimeNanos = pb.getInflightWaitTimeNanos
+    m.drainWaitTimeNanos = pb.getDrainWaitTimeNanos
+    m.compressTimeNanos = pb.getCompressTimeNanos
+    m.slowPushCount = pb.getSlowPushCount
+    m.maxPushRttNanos = pb.getMaxPushRttNanos
+    m.pushWorkerStats = pb.getPushWorkerStatsList.asScala.map { s =>
+      PushWorkerStats(
+        s.getWorkerUniqueId,
+        s.getPushCount,
+        s.getPushBytes,
+        s.getTotalPushRttNanos,
+        s.getFailureCount,
+        s.getLastFailureReason,
+        s.getPrimaryCongestedCount,
+        s.getReplicaCongestedCount)
+    }.asJava
+    m
+  }
+
   def toTransportMessage(message: Any): TransportMessage = message match {
     case _: PbCheckForWorkerTimeoutOrBuilder =>
       new TransportMessage(MessageType.CHECK_WORKER_TIMEOUT, null)
@@ -774,9 +905,7 @@ object ControlMessages extends Logging {
         .addAllCrc32PerPartition(crc32PerPartition.map(Integer.valueOf).toSeq.asJava)
         .addAllBytesWrittenPerPartition(bytesWrittenPerPartition.map(
           java.lang.Long.valueOf).toSeq.asJava)
-        .setMetrics(PbMapperMetrics.newBuilder()
-          .setUncompressedBytesWritten(metrics.uncompressedBytesWritten)
-          .setCompressedBytesWritten(metrics.compressedBytesWritten))
+        .setMetrics(toPbMapperMetrics(metrics))
         .build().toByteArray
       new TransportMessage(MessageType.MAPPER_END, payload, serdeVersion)
 
@@ -785,6 +914,64 @@ object ControlMessages extends Logging {
         .setStatus(status.getValue)
         .build().toByteArray
       new TransportMessage(MessageType.MAPPER_END_RESPONSE, payload, serdeVersion)
+
+    case ReportShuffleReadMetrics(
+          senderId,
+          seq,
+          totals,
+          shuffleDeltas,
+          workerFetchDeltas,
+          serdeVersion) =>
+      val totalsBuilder = PbReadTotalsDelta.newBuilder()
+        .setChunkWaitTimeNanos(totals.chunkWaitTimeNanos)
+        .setDecompressTimeNanos(totals.decompressTimeNanos)
+        .setCopyTimeNanos(totals.copyTimeNanos)
+        .setRetryCount(totals.retryCount)
+        .setRetryWaitTimeNanos(totals.retryWaitTimeNanos)
+        .setPeerSwitchCount(totals.peerSwitchCount)
+        .setExcludeAttemptCount(totals.excludeAttemptCount)
+        .setSlowChunkCount(totals.slowChunkCount)
+        .setMaxChunkRttNanos(totals.maxChunkRttNanos)
+      val builder = PbReportShuffleReadMetrics.newBuilder()
+        .setSenderId(senderId)
+        .setSeq(seq)
+        .setTotals(totalsBuilder)
+      if (shuffleDeltas != null) {
+        shuffleDeltas.asScala.foreach { d =>
+          builder.addShuffleDeltas(PbShuffleReadDelta.newBuilder()
+            .setShuffleId(d.shuffleId)
+            .setAppShuffleId(d.appShuffleId)
+            .setReadBytes(d.readBytes)
+            .setChunkCount(d.chunkCount)
+            .setChunkWaitTimeNanos(d.chunkWaitTimeNanos)
+            .setDecompressTimeNanos(d.decompressTimeNanos)
+            .setCopyTimeNanos(d.copyTimeNanos))
+        }
+      }
+      if (workerFetchDeltas != null) {
+        workerFetchDeltas.asScala.foreach { w =>
+          builder.addWorkerFetchDeltas(PbWorkerFetchDelta.newBuilder()
+            .setWorkerUniqueId(w.workerUniqueId)
+            .setChunkCount(w.chunkCount)
+            .setBytes(w.bytes)
+            .setTotalRttNanos(w.totalRttNanos)
+            .setMaxRttNanos(w.maxRttNanos))
+        }
+      }
+      new TransportMessage(
+        MessageType.REPORT_SHUFFLE_READ_METRICS,
+        builder.build().toByteArray,
+        serdeVersion)
+
+    case ReportShuffleReadMetricsResponse(status, metricsEnabled, serdeVersion) =>
+      val payload = PbReportShuffleReadMetricsResponse.newBuilder()
+        .setStatus(status.getValue)
+        .setMetricsEnabled(metricsEnabled)
+        .build().toByteArray
+      new TransportMessage(
+        MessageType.REPORT_SHUFFLE_READ_METRICS_RESPONSE,
+        payload,
+        serdeVersion)
 
     case GetReducerFileGroup(shuffleId, isSegmentGranularityVisible, serdeVersion) =>
       val payload = PbGetReducerFileGroup.newBuilder()
@@ -1293,9 +1480,7 @@ object ControlMessages extends Logging {
           crc32Array,
           bytesWrittenPerPartitionArray,
           message.getSerdeVersion,
-          MapperMetrics(
-            pbMapperEnd.getMetrics.getUncompressedBytesWritten,
-            pbMapperEnd.getMetrics.getCompressedBytesWritten))
+          fromPbMapperMetrics(pbMapperEnd.getMetrics))
 
       case READ_REDUCER_PARTITION_END_VALUE =>
         val pbReadReducerPartitionEnd = PbReadReducerPartitionEnd.parseFrom(message.getPayload)
@@ -1642,6 +1827,53 @@ object ControlMessages extends Logging {
           PbSerDeUtils.fromPbUserIdentifier(pbRegisterApplicationInfo.getUserIdentifier),
           pbRegisterApplicationInfo.getExtraInfoMap,
           pbRegisterApplicationInfo.getRequestId)
+
+      case REPORT_SHUFFLE_READ_METRICS_VALUE =>
+        val pb = PbReportShuffleReadMetrics.parseFrom(message.getPayload)
+        val totals =
+          if (pb.hasTotals) {
+            val t = pb.getTotals
+            ReadTotalsDelta(
+              t.getChunkWaitTimeNanos,
+              t.getDecompressTimeNanos,
+              t.getCopyTimeNanos,
+              t.getRetryCount,
+              t.getRetryWaitTimeNanos,
+              t.getPeerSwitchCount,
+              t.getExcludeAttemptCount,
+              t.getSlowChunkCount,
+              t.getMaxChunkRttNanos)
+          } else ReadTotalsDelta()
+        ReportShuffleReadMetrics(
+          pb.getSenderId,
+          pb.getSeq,
+          totals,
+          pb.getShuffleDeltasList.asScala.map { d =>
+            ShuffleReadDelta(
+              d.getShuffleId,
+              d.getAppShuffleId,
+              d.getReadBytes,
+              d.getChunkCount,
+              d.getChunkWaitTimeNanos,
+              d.getDecompressTimeNanos,
+              d.getCopyTimeNanos)
+          }.asJava,
+          pb.getWorkerFetchDeltasList.asScala.map { w =>
+            WorkerFetchDelta(
+              w.getWorkerUniqueId,
+              w.getChunkCount,
+              w.getBytes,
+              w.getTotalRttNanos,
+              w.getMaxRttNanos)
+          }.asJava,
+          message.getSerdeVersion)
+
+      case REPORT_SHUFFLE_READ_METRICS_RESPONSE_VALUE =>
+        val pb = PbReportShuffleReadMetricsResponse.parseFrom(message.getPayload)
+        ReportShuffleReadMetricsResponse(
+          StatusCode.fromValue(pb.getStatus),
+          pb.getMetricsEnabled,
+          message.getSerdeVersion)
     }
   }
 }

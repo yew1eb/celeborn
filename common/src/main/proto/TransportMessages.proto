@@ -119,6 +119,8 @@ enum MessageType {
   REGISTER_APPLICATION_INFO = 96;
   REQUEST_WORKERS = 97;
   REQUEST_WORKERS_RESPONSE = 98;
+  REPORT_SHUFFLE_READ_METRICS = 99;
+  REPORT_SHUFFLE_READ_METRICS_RESPONSE = 100;
 }
 
 enum StreamType {
@@ -392,6 +394,29 @@ message PbMapperMetrics {
   int64 uncompressedBytesWritten = 1;
   // Bytes pushed after compression/encryption; 0 means not reported.
   int64 compressedBytesWritten = 2;
+  // Extended write-path timing/cost metrics in nanoseconds (0 when not collected).
+  int64 serializeTimeNanos = 3;
+  int64 copyTimeNanos = 4;
+  int64 queueWaitTimeNanos = 5;
+  int64 queueStallTimeNanos = 6;
+  int64 inflightWaitTimeNanos = 7;
+  int64 drainWaitTimeNanos = 8;
+  int64 compressTimeNanos = 9;
+  int64 slowPushCount = 10;
+  int64 maxPushRttNanos = 11;
+  repeated PbPushWorkerStats pushWorkerStats = 12;
+}
+
+message PbPushWorkerStats {
+  // WorkerInfo.toUniqueId (host:rpcPort:pushPort:fetchPort:replicatePort).
+  string workerUniqueId = 1;
+  int64 pushCount = 2;
+  int64 pushBytes = 3;
+  int64 totalPushRttNanos = 4;
+  int64 failureCount = 5;
+  string lastFailureReason = 6;
+  int64 primaryCongestedCount = 7;
+  int64 replicaCongestedCount = 8;
 }
 
 message PbMapperEnd {
@@ -1128,4 +1153,49 @@ message PbRegisterApplicationInfo {
   PbUserIdentifier userIdentifier = 2;
   map<string, string> extraInfo = 3;
   string requestId = 4;
+}
+
+// Batched per-executor read metrics sent from executors to the driver LifecycleManager.
+message PbWorkerFetchDelta {
+  // WorkerInfo.toUniqueId (host:rpcPort:pushPort:fetchPort:replicatePort).
+  string workerUniqueId = 1;
+  int64 chunkCount = 2;
+  int64 bytes = 3;
+  int64 totalRttNanos = 4;
+  int64 maxRttNanos = 5;
+}
+
+message PbShuffleReadDelta {
+  int32 shuffleId = 1;
+  int32 appShuffleId = 2;
+  int64 readBytes = 3;
+  int64 chunkCount = 4;
+  int64 chunkWaitTimeNanos = 5;
+  int64 decompressTimeNanos = 6;
+  int64 copyTimeNanos = 7;
+}
+
+message PbReadTotalsDelta {
+  int64 chunkWaitTimeNanos = 1;
+  int64 decompressTimeNanos = 2;
+  int64 copyTimeNanos = 3;
+  int64 retryCount = 4;
+  int64 retryWaitTimeNanos = 5;
+  int64 peerSwitchCount = 6;
+  int64 excludeAttemptCount = 7;
+  int64 slowChunkCount = 8;
+  int64 maxChunkRttNanos = 9;
+}
+
+message PbReportShuffleReadMetrics {
+  string senderId = 1;
+  int64 seq = 2;
+  PbReadTotalsDelta totals = 3;
+  repeated PbShuffleReadDelta shuffleDeltas = 4;
+  repeated PbWorkerFetchDelta workerFetchDeltas = 5;
+}
+
+message PbReportShuffleReadMetricsResponse {
+  int32 status = 1;
+  bool metricsEnabled = 2;
 }

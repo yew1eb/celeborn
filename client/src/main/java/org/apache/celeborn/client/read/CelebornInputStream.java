@@ -281,6 +281,7 @@ public abstract class CelebornInputStream extends InputStream {
 
     private boolean containLocalRead = false;
     private ShuffleClient shuffleClient;
+    private final ReadStreamStats streamStats;
     private int appShuffleId;
     private int shuffleId;
     private int partitionId;
@@ -401,19 +402,55 @@ public abstract class CelebornInputStream extends InputStream {
         fetchChunkMaxRetry = conf.clientFetchMaxRetriesForEachReplica();
       }
       this.retryWaitMs = conf.networkIoRetryWaitMs(TransportModuleConstants.DATA_MODULE);
-      this.callback = metricsCallback;
+      this.shuffleClient = shuffleClient;
+      this.streamStats = shuffleClient.isReadMetricsEnabled() ? new ReadStreamStats() : null;
+      this.callback = wrapMetricsCallback(metricsCallback);
       this.exceptionMaker = exceptionMaker;
       this.cryptoHandler = cryptoHandler;
       this.partitionId = partitionId;
       this.appShuffleId = appShuffleId;
       this.shuffleId = shuffleId;
-      this.shuffleClient = shuffleClient;
 
       boolean chunkPrefetchEnabled = conf.clientChunkPrefetchEnabled();
       moveToNextReader(chunkPrefetchEnabled);
       if (chunkPrefetchEnabled) {
         init();
         firstChunk = false;
+      }
+    }
+
+    private MetricsCallback wrapMetricsCallback(final MetricsCallback delegate) {
+      if (streamStats == null) {
+        return delegate;
+      }
+      return new MetricsCallback() {
+        @Override
+        public void incBytesRead(long bytesRead) {
+          delegate.incBytesRead(bytesRead);
+          streamStats.addReadBytes(bytesRead);
+        }
+
+        @Override
+        public void incReadTime(long time) {
+          delegate.incReadTime(time);
+          streamStats.addChunkWaitTimeNanos(TimeUnit.MILLISECONDS.toNanos(time));
+        }
+
+        @Override
+        public void incDuplicateBytesRead(long bytesRead) {
+          delegate.incDuplicateBytesRead(bytesRead);
+        }
+      };
+    }
+
+    private void sleepRetryWait(long waitMs) {
+      long startNs = System.nanoTime();
+      try {
+        Uninterruptibles.sleepUninterruptibly(waitMs, TimeUnit.MILLISECONDS);
+      } finally {
+        if (streamStats != null) {
+          streamStats.addRetryWaitTimeNanos(System.nanoTime() - startNs);
+        }
       }
     }
 
@@ -515,13 +552,17 @@ public abstract class CelebornInputStream extends InputStream {
             throw interruptedIOException(e);
           }
           lastException = e;
+          if (streamStats != null) {
+            streamStats.addRetryCount(1);
+            streamStats.addExcludeAttemptCount(1);
+          }
           shuffleClient.excludeFailedFetchLocation(location.hostAndFetchPort(), e);
           fetchChunkRetryCnt++;
           if (location.hasPeer() && !readSkewPartitionWithoutMapRange) {
             // fetchChunkRetryCnt % 2 == 0 means both replicas have been tried,
             // so sleep before next try.
             if (fetchChunkRetryCnt % 2 == 0) {
-              Uninterruptibles.sleepUninterruptibly(retryWaitMs, TimeUnit.MILLISECONDS);
+              sleepRetryWait(retryWaitMs);
             }
             logger.warn(
                 "CreatePartitionReader failed {}/{} times for location {}, change to peer",
@@ -555,6 +596,9 @@ public abstract class CelebornInputStream extends InputStream {
               pbStreamHandler = null;
             }
             location = location.getPeer();
+            if (streamStats != null) {
+              streamStats.addPeerSwitchCount(1);
+            }
           } else {
             logger.warn(
                 "CreatePartitionReader failed {}/{} times for location {}, retry the same location",
@@ -562,7 +606,7 @@ public abstract class CelebornInputStream extends InputStream {
                 fetchChunkMaxRetry,
                 location,
                 e);
-            Uninterruptibles.sleepUninterruptibly(retryWaitMs, TimeUnit.MILLISECONDS);
+            sleepRetryWait(retryWaitMs);
           }
         }
       }
@@ -590,6 +634,10 @@ public abstract class CelebornInputStream extends InputStream {
             }
             throw interrupted;
           }
+          if (streamStats != null) {
+            streamStats.addRetryCount(1);
+            streamStats.addExcludeAttemptCount(1);
+          }
           shuffleClient.excludeFailedFetchLocation(
               currentReader.getLocation().hostAndFetchPort(), e);
           fetchChunkRetryCnt++;
@@ -613,10 +661,13 @@ public abstract class CelebornInputStream extends InputStream {
               // fetchChunkRetryCnt % 2 == 0 means both replicas have been tried,
               // so sleep before next try.
               if (fetchChunkRetryCnt % 2 == 0) {
-                Uninterruptibles.sleepUninterruptibly(retryWaitMs, TimeUnit.MILLISECONDS);
+                sleepRetryWait(retryWaitMs);
               }
               // We must not use checkpoint for peer location since chunkIds don't always match
               // across peers
+              if (streamStats != null) {
+                streamStats.addPeerSwitchCount(1);
+              }
               currentReader = createReaderWithRetry(currentReader.getLocation().getPeer(), null);
             } else {
               logger.warn(
@@ -625,7 +676,7 @@ public abstract class CelebornInputStream extends InputStream {
                   fetchChunkMaxRetry,
                   currentReader.getLocation(),
                   e);
-              Uninterruptibles.sleepUninterruptibly(retryWaitMs, TimeUnit.MILLISECONDS);
+              sleepRetryWait(retryWaitMs);
               // When reading from the same host again, it is possible to skip already read data
               // chunks,
               // improving read performance during retries.
@@ -693,7 +744,8 @@ public abstract class CelebornInputStream extends InputStream {
                 callback,
                 startChunkIndex,
                 endChunkIndex,
-                checkpointMetadata);
+                checkpointMetadata,
+                streamStats);
           }
         case S3:
         case OSS:
@@ -756,7 +808,12 @@ public abstract class CelebornInputStream extends InputStream {
         }
 
         int bytesToRead = Math.min(limit - position, len - readBytes);
+        boolean timeCopy = streamStats != null && streamStats.isActive();
+        long copyStart = timeCopy ? System.nanoTime() : 0L;
         System.arraycopy(rawDataBuf, position, b, off + readBytes, bytesToRead);
+        if (timeCopy) {
+          streamStats.addCopyTimeNanos(System.nanoTime() - copyStart);
+        }
         position += bytesToRead;
         readBytes += bytesToRead;
       }
@@ -765,41 +822,53 @@ public abstract class CelebornInputStream extends InputStream {
     }
 
     @Override
-    public synchronized void close() {
-      if (!closed) {
-        int locationsCount = locations.size();
-        logger.debug(
-            "AppShuffleId {}, shuffleId {}, partitionId {}, total location count {}, read {}, skip {}",
-            appShuffleId,
-            shuffleId,
-            partitionId,
-            locationsCount,
-            locationsCount - skipCount.sum(),
-            skipCount.sum());
-        if (currentChunk != null) {
-          logger.debug("Release chunk {}", currentChunk);
-          currentChunk.release();
-          currentChunk = null;
-        }
-        if (currentReader != null) {
-          logger.debug("Closing reader");
-          currentReader.close();
-          currentReader = null;
-        }
-        if (containLocalRead) {
-          ShuffleClient.printReadStats(logger);
-        }
+    public void close() {
+      ReadStreamStats statsToReport = null;
+      synchronized (this) {
+        if (!closed) {
+          int locationsCount = locations.size();
+          logger.debug(
+              "AppShuffleId {}, shuffleId {}, partitionId {}, total location count {}, read {}, skip {}",
+              appShuffleId,
+              shuffleId,
+              partitionId,
+              locationsCount,
+              locationsCount - skipCount.sum(),
+              skipCount.sum());
+          if (currentChunk != null) {
+            logger.debug("Release chunk {}", currentChunk);
+            currentChunk.release();
+            currentChunk = null;
+          }
+          if (currentReader != null) {
+            logger.debug("Closing reader");
+            currentReader.close();
+            currentReader = null;
+          }
+          if (containLocalRead) {
+            ShuffleClient.printReadStats(logger);
+          }
 
-        compressedBuf = null;
-        rawDataBuf = null;
-        encryptedBuf = null;
-        batchesRead = null;
-        locations = null;
-        attempts = null;
-        decompressor = null;
-        fetchExcludedWorkers = null;
+          compressedBuf = null;
+          rawDataBuf = null;
+          encryptedBuf = null;
+          batchesRead = null;
+          locations = null;
+          attempts = null;
+          decompressor = null;
+          fetchExcludedWorkers = null;
 
-        closed = true;
+          closed = true;
+          statsToReport = streamStats;
+        }
+      }
+      if (statsToReport != null) {
+        try {
+          // Non-blocking in-memory merge only; never performs RPC on the close path.
+          shuffleClient.reportReadMetrics(appShuffleId, shuffleId, statsToReport);
+        } catch (Throwable ignored) {
+          // Reporting failure must never fail stream close.
+        }
       }
     }
 
@@ -980,7 +1049,12 @@ public abstract class CelebornInputStream extends InputStream {
             if (rawDataBuf.length < originalLength) {
               rawDataBuf = new byte[originalLength];
             }
+            boolean timeDecompress = streamStats != null && streamStats.isActive();
+            long decompressStart = timeDecompress ? System.nanoTime() : 0L;
             limit = decompressor.decompress(compressedBuf, rawDataBuf, 0);
+            if (timeDecompress) {
+              streamStats.addDecompressTimeNanos(System.nanoTime() - decompressStart);
+            }
           } else {
             limit = size;
           }

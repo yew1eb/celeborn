@@ -20,6 +20,7 @@ package org.apache.celeborn.client.read;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -83,6 +84,10 @@ public class WorkerPartitionReader implements PartitionReader {
 
   private Optional<PartitionReaderCheckpointMetadata> partitionReaderCheckpointMetadata;
 
+  private final ReadStreamStats streamStats;
+  private final long slowChunkThresholdNs;
+  private final ConcurrentHashMap<Integer, Long> chunkFetchStartTimes = new ConcurrentHashMap<>();
+
   WorkerPartitionReader(
       CelebornConf conf,
       String shuffleKey,
@@ -98,6 +103,42 @@ public class WorkerPartitionReader implements PartitionReader {
       int endChunkIndex,
       Optional<PartitionReaderCheckpointMetadata> checkpointMetadata)
       throws IOException, InterruptedException {
+    this(
+        conf,
+        shuffleKey,
+        location,
+        pbStreamHandler,
+        clientFactory,
+        startMapIndex,
+        endMapIndex,
+        fetchChunkRetryCnt,
+        fetchChunkMaxRetry,
+        metricsCallback,
+        startChunkIndex,
+        endChunkIndex,
+        checkpointMetadata,
+        null);
+  }
+
+  WorkerPartitionReader(
+      CelebornConf conf,
+      String shuffleKey,
+      PartitionLocation location,
+      PbStreamHandler pbStreamHandler,
+      TransportClientFactory clientFactory,
+      int startMapIndex,
+      int endMapIndex,
+      int fetchChunkRetryCnt,
+      int fetchChunkMaxRetry,
+      MetricsCallback metricsCallback,
+      int startChunkIndex,
+      int endChunkIndex,
+      Optional<PartitionReaderCheckpointMetadata> checkpointMetadata,
+      ReadStreamStats streamStats)
+      throws IOException, InterruptedException {
+    this.streamStats = streamStats;
+    this.slowChunkThresholdNs =
+        TimeUnit.MILLISECONDS.toNanos(conf.clientFetchSlowChunkThresholdMs());
     this.shuffleKey = shuffleKey;
     fetchMaxReqsInFlight = conf.clientFetchMaxReqsInFlight();
     results = new LinkedBlockingQueue<>();
@@ -112,6 +153,7 @@ public class WorkerPartitionReader implements PartitionReader {
           @Override
           public void onSuccess(int chunkIndex, ManagedBuffer buffer) {
             synchronized (closeLock) {
+              Long startNs = chunkFetchStartTimes.remove(chunkIndex);
               if (!closed) {
                 ByteBuf buf = ((NettyManagedBuffer) buffer).getBuf();
                 Pair<Integer, ByteBuf> chunk = Pair.of(chunkIndex, buf);
@@ -122,12 +164,24 @@ public class WorkerPartitionReader implements PartitionReader {
                   buf.release();
                   throw t;
                 }
+                if (startNs != null && streamStats != null && streamStats.isActive()) {
+                  try {
+                    streamStats.recordWorkerChunk(
+                        location.getWorker().toUniqueId(),
+                        buf.readableBytes(),
+                        System.nanoTime() - startNs,
+                        slowChunkThresholdNs);
+                  } catch (Throwable ignored) {
+                    // Stats must never affect buffer ownership.
+                  }
+                }
               }
             }
           }
 
           @Override
           public void onFailure(int chunkIndex, Throwable e) {
+            chunkFetchStartTimes.remove(chunkIndex);
             String errorMsg =
                 String.format("Fetch chunk %d of shuffle key %s failed.", chunkIndex, shuffleKey);
             logger.error(errorMsg, e);
@@ -245,6 +299,7 @@ public class WorkerPartitionReader implements PartitionReader {
     synchronized (closeLock) {
       closed = true;
     }
+    chunkFetchStartTimes.clear();
     // Only release chunks that next() has not taken.
     Pair<Integer, ByteBuf> chunk;
     while ((chunk = results.poll()) != null) {
@@ -314,6 +369,9 @@ public class WorkerPartitionReader implements PartitionReader {
               logger.error("PartitionReader thread interrupted while fetching chunks.");
               throw e;
             }
+          }
+          if (streamStats != null && streamStats.isActive()) {
+            chunkFetchStartTimes.put(chunkIndex, System.nanoTime());
           }
           client.fetchChunk(streamHandler.getStreamId(), chunkIndex, fetchTimeoutMs, callback);
           inflightRequestCount++;

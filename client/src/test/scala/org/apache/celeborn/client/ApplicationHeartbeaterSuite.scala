@@ -30,6 +30,7 @@ import org.scalatest.concurrent.Eventually._
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.celeborn.CelebornFunSuite
+import org.apache.celeborn.client.listener.ApplicationHealthSnapshot
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.client.MasterClient
 import org.apache.celeborn.common.metrics.{ClientMetric, MetricType}
@@ -173,5 +174,94 @@ class ApplicationHeartbeaterSuite extends CelebornFunSuite {
     heartbeater.stop()
 
     sent.asScala.toList
+  }
+
+  test("health callback receives success and failure heartbeats with last success timestamp") {
+    val conf = new CelebornConf()
+    conf.set(CelebornConf.APPLICATION_UNREGISTER_ENABLED.key, "false")
+    conf.set(CelebornConf.METRICS_ENABLED.key, "false")
+    conf.set(CelebornConf.CLIENT_METRICS_ENABLED.key, "false")
+    conf.set(CelebornConf.APPLICATION_HEARTBEAT_INTERVAL.key, "150ms")
+
+    val callCount = new java.util.concurrent.atomic.AtomicInteger(0)
+    val masterClient = mock(classOf[MasterClient])
+    when(masterClient.askSync[AnyRef](any[Message](), any[Class[AnyRef]]())).thenAnswer(
+      (_: InvocationOnMock) => {
+        val n = callCount.incrementAndGet()
+        if (n <= 2) {
+          HeartbeatFromApplicationResponse(
+            StatusCode.SUCCESS,
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.singletonList(Int.box(1)),
+            CheckQuotaResponse(isAvailable = true, ""))
+        } else if (n % 2 == 0) {
+          HeartbeatFromApplicationResponse(
+            StatusCode.SLOT_NOT_AVAILABLE,
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            CheckQuotaResponse(isAvailable = false, "quota exceeded"))
+        } else {
+          throw new RuntimeException("simulated network failure")
+        }
+      })
+
+    val snapshots = new CopyOnWriteArrayList[ApplicationHealthSnapshot]()
+    val delta = Map[String, java.lang.Long]("com.example.ForceFallbackPolicy" -> Long.box(3L))
+    val heartbeater = new ApplicationHeartbeater(
+      "app-health-1",
+      conf,
+      masterClient,
+      () => ((0L, 0L), (0L, 0L, delta, Map.empty[String, java.lang.Long])),
+      new WorkerStatusTracker(conf, null),
+      ConcurrentHashMap.newKeySet[Int](),
+      _ => (),
+      healthCallback = (response, lastSuccessMs, fallbackDelta) => {
+        val quota = if (response.checkQuotaResponse != null) response.checkQuotaResponse else null
+        val fbMap = new java.util.HashMap[String, java.lang.Long]()
+        fallbackDelta.foreach { case (k, v) => fbMap.put(k, v) }
+        val snap = new ApplicationHealthSnapshot(
+          System.currentTimeMillis(),
+          lastSuccessMs,
+          response.statusCode.name(),
+          quota != null && quota.isAvailable,
+          if (quota != null) quota.reason else "",
+          0,
+          0,
+          0,
+          if (response.registeredShuffles != null) response.registeredShuffles.size() else -1,
+          Collections.emptyMap[String, String](),
+          Collections.emptyMap[String, java.lang.Long](),
+          Collections.emptyList[String](),
+          fbMap)
+        snapshots.add(snap)
+      })
+    heartbeater.start()
+    try {
+      eventually(timeout(Span(10, Seconds))) {
+        val all = snapshots.asScala.toList
+        assert(all.exists(_.getHeartbeatStatus == StatusCode.SUCCESS.name()))
+        assert(all.exists(_.getHeartbeatStatus == StatusCode.REQUEST_FAILED.name()))
+        assert(all.exists(s =>
+          s.getHeartbeatStatus == StatusCode.SLOT_NOT_AVAILABLE.name() && !s.isQuotaAvailable && s.getQuotaReason == "quota exceeded"))
+      }
+    } finally {
+      heartbeater.stop()
+    }
+
+    val all = snapshots.asScala.toList
+    val successSnapshots = all.filter(_.getHeartbeatStatus == StatusCode.SUCCESS.name())
+    val lastSuccessMs = successSnapshots.last.getLastSuccessHeartbeatMs
+    assert(lastSuccessMs > 0L)
+    // Non-success snapshots observed after the last success keep that last success timestamp.
+    val lastSuccessIndex =
+      all.lastIndexWhere(s => s.getHeartbeatStatus == StatusCode.SUCCESS.name())
+    all.drop(lastSuccessIndex + 1).filter(_.getLastSuccessHeartbeatMs > 0).foreach { s =>
+      assert(s.getLastSuccessHeartbeatMs == lastSuccessMs)
+    }
+    assert(all.forall(_.getShuffleFallbackDelta.get("com.example.ForceFallbackPolicy") == 3L))
   }
 }

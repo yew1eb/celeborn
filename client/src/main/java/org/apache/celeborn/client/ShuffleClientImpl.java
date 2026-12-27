@@ -22,6 +22,8 @@ import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -43,8 +45,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.client.compress.Compressor;
+import org.apache.celeborn.client.listener.ShuffleReadMetricsBatch;
 import org.apache.celeborn.client.read.CelebornInputStream;
 import org.apache.celeborn.client.read.MetricsCallback;
+import org.apache.celeborn.client.read.ReadMetricsAggregator;
+import org.apache.celeborn.client.read.ReadStreamStats;
 import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.exception.CelebornBroadcastException;
@@ -119,6 +124,21 @@ public class ShuffleClientImpl extends ShuffleClient {
 
   // shuffleIds which have finished all map tasks
   protected final Set<Integer> stageEndShuffleSet = ConcurrentHashMap.newKeySet();
+
+  // Executor-side read metrics aggregation and background batched reporting to driver LM.
+  private static final long READ_METRICS_REPORT_INTERVAL_MS = 5000L;
+  private static final int READ_METRICS_MAX_CONSECUTIVE_FAILURES = 10;
+  private final String readMetricsSenderId = UUID.randomUUID().toString();
+  private final ReadMetricsAggregator readMetricsAggregator = new ReadMetricsAggregator();
+  private volatile boolean readMetricsActive = false;
+  private final java.util.concurrent.atomic.AtomicBoolean readMetricsNudgeQueued =
+      new java.util.concurrent.atomic.AtomicBoolean(false);
+  private ScheduledExecutorService readMetricsReporterExecutor;
+  // State below is only accessed by the single reporter thread (or under reporter stop).
+  private long readMetricsNextSeq = 1L;
+  private int readMetricsConsecutiveFailures = 0;
+  private ShuffleReadMetricsBatch pendingReadMetricsBatch;
+  private long pendingReadMetricsSeq;
 
   // key: shuffleId-mapId-attemptId
   protected final Map<String, PushState> pushStates = JavaUtils.newConcurrentHashMap();
@@ -261,6 +281,135 @@ public class ShuffleClientImpl extends ShuffleClient {
         throw new IllegalStateException("S3 type is requred but the S3 client was not created");
     }
     logger.info("Created ShuffleClientImpl, appUniqueId: {}", appUniqueId);
+    if (conf.clientSparkUIEnabled()) {
+      readMetricsActive = true;
+      readMetricsReporterExecutor =
+          Executors.newSingleThreadScheduledExecutor(
+              r -> {
+                Thread t = new Thread(r, "celeborn-read-metrics-reporter");
+                t.setDaemon(true);
+                return t;
+              });
+      readMetricsReporterExecutor.scheduleWithFixedDelay(
+          this::reportReadMetricsSafely,
+          READ_METRICS_REPORT_INTERVAL_MS,
+          READ_METRICS_REPORT_INTERVAL_MS,
+          TimeUnit.MILLISECONDS);
+    }
+  }
+
+  @Override
+  public boolean isReadMetricsEnabled() {
+    return readMetricsActive && conf.clientSparkUIEnabled();
+  }
+
+  /**
+   * Called once per closed input stream; only merges into the in-memory executor aggregator in
+   * nanoseconds. Never performs RPC on the caller thread.
+   */
+  @Override
+  public void reportReadMetrics(int appShuffleId, int shuffleId, ReadStreamStats stats) {
+    if (!isReadMetricsEnabled() || stats == null || !stats.isActive()) {
+      return;
+    }
+    readMetricsAggregator.merge(appShuffleId, shuffleId, stats);
+    // Coalesced non-blocking nudge: wake the single reporter thread immediately so closed-stream
+    // stats are sent in milliseconds rather than waiting for the 5s periodic tick. Concurrent
+    // stream
+    // closes coalesce into at most one extra queued run on the same single-thread executor.
+    if (readMetricsNudgeQueued.compareAndSet(false, true)) {
+      ScheduledExecutorService exec = readMetricsReporterExecutor;
+      if (exec != null && !exec.isShutdown()) {
+        try {
+          exec.execute(
+              () -> {
+                readMetricsNudgeQueued.set(false);
+                reportReadMetricsSafely();
+              });
+        } catch (RejectedExecutionException e) {
+          readMetricsNudgeQueued.set(false);
+        }
+      } else {
+        readMetricsNudgeQueued.set(false);
+      }
+    }
+  }
+
+  private void reportReadMetricsSafely() {
+    try {
+      if (!isReadMetricsEnabled()) {
+        stopReadMetricsReporter();
+        return;
+      }
+      if (pendingReadMetricsBatch == null) {
+        pendingReadMetricsBatch = readMetricsAggregator.drainBatch();
+        if (pendingReadMetricsBatch == null) {
+          return;
+        }
+        pendingReadMetricsSeq = readMetricsNextSeq++;
+      }
+      RpcEndpointRef lmRef = lifecycleManagerRef;
+      if (lmRef == null) {
+        return;
+      }
+      ReportShuffleReadMetrics msg =
+          new ReportShuffleReadMetrics(
+              readMetricsSenderId,
+              pendingReadMetricsSeq,
+              pendingReadMetricsBatch.getTotals(),
+              pendingReadMetricsBatch.getShuffleDeltas(),
+              pendingReadMetricsBatch.getWorkerFetchDeltas(),
+              SerdeVersion.V1);
+      ReportShuffleReadMetricsResponse response =
+          lmRef.askSync(
+              msg,
+              0,
+              rpcRetryWait,
+              ClassTag$.MODULE$.apply(ReportShuffleReadMetricsResponse.class));
+      if (response != null && response.status() == StatusCode.SUCCESS) {
+        pendingReadMetricsBatch = null;
+        readMetricsConsecutiveFailures = 0;
+        if (!response.metricsEnabled()) {
+          logger.info(
+              "Driver LifecycleManager has no read metrics listeners; stopping extended read metrics reporting.");
+          stopReadMetricsReporter();
+        }
+      } else {
+        onReadMetricsReportFailure(
+            new CelebornIOException("Unexpected read metrics report response: " + response));
+      }
+    } catch (Throwable t) {
+      onReadMetricsReportFailure(t);
+    }
+  }
+
+  private void onReadMetricsReportFailure(Throwable t) {
+    if (!readMetricsActive) {
+      return;
+    }
+    readMetricsConsecutiveFailures++;
+    if (readMetricsConsecutiveFailures == 1 || readMetricsConsecutiveFailures % 5 == 0) {
+      logger.warn(
+          "Failed to report batched read metrics to LifecycleManager (consecutive failures {}): {}",
+          readMetricsConsecutiveFailures,
+          String.valueOf(t.getMessage()));
+    }
+    if (readMetricsConsecutiveFailures >= READ_METRICS_MAX_CONSECUTIVE_FAILURES) {
+      logger.warn(
+          "Disabling extended read metrics reporting after {} consecutive failures.",
+          readMetricsConsecutiveFailures);
+      stopReadMetricsReporter();
+    }
+  }
+
+  private void stopReadMetricsReporter() {
+    readMetricsActive = false;
+    pendingReadMetricsBatch = null;
+    readMetricsAggregator.clear();
+    ScheduledExecutorService exec = readMetricsReporterExecutor;
+    if (exec != null) {
+      exec.shutdownNow();
+    }
   }
 
   protected List<TransportClientBootstrap> createBootstraps() {
@@ -427,7 +576,14 @@ public class ShuffleClientImpl extends ShuffleClient {
             String shuffleKey = Utils.makeShuffleKey(appUniqueId, shuffleId);
             PushData newPushData =
                 new PushData(PRIMARY_MODE, shuffleKey, newLoc.getUniqueId(), newBuffer);
-            client.pushData(newPushData, pushDataTimeout, pushDataRpcResponseCallback);
+            client.pushData(
+                newPushData,
+                pushDataTimeout,
+                trackPushCost(
+                    pushDataRpcResponseCallback,
+                    pushState,
+                    body.length,
+                    newLoc.getWorker().toUniqueId()));
           } else {
             throw new RuntimeException(
                 "Mock push data submit retry failed. remainReviveTimes = "
@@ -604,6 +760,56 @@ public class ShuffleClientImpl extends ShuffleClient {
                   batchRemovalStarted),
           pushRetryBackoffMs(maxReviveTimes - (remainReviveTimes - 1)));
     }
+  }
+
+  /**
+   * Wraps a single push network attempt with read-only cost observation. Uses response.duplicate()
+   * to inspect status without consuming bytes, never alters delegate behavior, and excludes split
+   * retries and congestion responses from successful push byte/RTT counters (congestion is counted
+   * separately).
+   */
+  private RpcResponseCallback trackPushCost(
+      RpcResponseCallback delegate, PushState pushState, long pushBytes, String workerUniqueId) {
+    if (!conf.clientSparkUIEnabled() || pushState == null) {
+      return delegate;
+    }
+    final long startNs = System.nanoTime();
+    final long slowPushThresholdNs =
+        TimeUnit.MILLISECONDS.toNanos(conf.clientPushSlowPushThresholdMs());
+    return new RpcResponseCallback() {
+      @Override
+      public void onSuccess(ByteBuffer response) {
+        try {
+          long rttNs = System.nanoTime() - startNs;
+          boolean hasReason = response != null && response.remaining() > 0;
+          byte reason = hasReason ? response.duplicate().get() : 0;
+          if (hasReason
+              && (reason == StatusCode.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED.getValue()
+                  || reason == StatusCode.PUSH_DATA_SUCCESS_REPLICA_CONGESTED.getValue())) {
+            pushState.recordPushCongested(
+                workerUniqueId,
+                reason == StatusCode.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED.getValue());
+          } else if (!hasReason
+              || (reason != StatusCode.SOFT_SPLIT.getValue()
+                  && reason != StatusCode.HARD_SPLIT.getValue())) {
+            pushState.recordPushSuccess(workerUniqueId, pushBytes, rttNs, slowPushThresholdNs);
+          }
+        } catch (Throwable ignored) {
+          // Never interfere with the push state machine.
+        }
+        delegate.onSuccess(response);
+      }
+
+      @Override
+      public void onFailure(Throwable e) {
+        try {
+          pushState.recordPushFailure(workerUniqueId, e == null ? null : e.getMessage());
+        } catch (Throwable ignored) {
+          // Never interfere with the push state machine.
+        }
+        delegate.onFailure(e);
+      }
+    };
   }
 
   private Pair<String, String> genAddressPair(PartitionLocation loc) {
@@ -1113,7 +1319,12 @@ public class ShuffleClientImpl extends ShuffleClient {
     if (shuffleCompressionEnabled && !skipCompress) {
       // compress data
       final Compressor compressor = compressorThreadLocal.get();
-      compressor.compress(data, offset, length);
+      long compressStartNs = System.nanoTime();
+      try {
+        compressor.compress(data, offset, length);
+      } finally {
+        pushState.addCompressTimeNanos(System.nanoTime() - compressStartNs);
+      }
 
       data = compressor.getCompressedBuffer();
       offset = 0;
@@ -1444,7 +1655,11 @@ public class ShuffleClientImpl extends ShuffleClient {
             assert dataClientFactory != null;
             TransportClient client =
                 dataClientFactory.createClient(loc.getHost(), loc.getPushPort(), partitionId);
-            client.pushData(pushData, pushDataTimeout, wrappedCallback);
+            client.pushData(
+                pushData,
+                pushDataTimeout,
+                trackPushCost(
+                    wrappedCallback, pushState, body.length, loc.getWorker().toUniqueId()));
           } else {
             wrappedCallback.onFailure(
                 new CelebornIOException(
@@ -1938,7 +2153,14 @@ public class ShuffleClientImpl extends ShuffleClient {
         if (!testRetryRevive || remainReviveTimes < 1) {
           assert dataClientFactory != null;
           TransportClient client = dataClientFactory.createClient(host, port);
-          client.pushMergedData(mergedData, pushDataTimeout, wrappedCallback);
+          client.pushMergedData(
+              mergedData,
+              pushDataTimeout,
+              trackPushCost(
+                  wrappedCallback,
+                  pushState,
+                  groupedBatchBytesSize,
+                  batches.get(0).loc.getWorker().toUniqueId()));
         } else {
           wrappedCallback.onFailure(
               new CelebornIOException(
@@ -2006,6 +2228,33 @@ public class ShuffleClientImpl extends ShuffleClient {
     try {
       limitZeroInFlight(mapKey, pushState);
 
+      MapperMetrics effectiveMetrics = metrics == null ? new MapperMetrics(0L, 0L) : metrics;
+      if (conf.clientSparkUIEnabled()) {
+        effectiveMetrics
+            .withQueueWaitTimeNanos(pushState.getQueueWaitTimeNanos())
+            .withQueueStallTimeNanos(pushState.getQueueStallTimeNanos())
+            .withInflightWaitTimeNanos(pushState.getInflightWaitTimeNanos())
+            .withDrainWaitTimeNanos(pushState.getDrainWaitTimeNanos())
+            .withCompressTimeNanos(pushState.getCompressTimeNanos())
+            .withSlowPushCount(pushState.getSlowPushCount())
+            .withMaxPushRttNanos(pushState.getMaxPushRttNanos());
+        List<PushState.PushWorkerSnapshot> snapshots = pushState.getPushWorkerSnapshots();
+        List<PushWorkerStats> workerStats = new ArrayList<>(snapshots.size());
+        for (PushState.PushWorkerSnapshot s : snapshots) {
+          workerStats.add(
+              new PushWorkerStats(
+                  s.workerUniqueId,
+                  s.pushCount,
+                  s.pushBytes,
+                  s.totalPushRttNanos,
+                  s.failureCount,
+                  s.lastFailureReason,
+                  s.primaryCongestedCount,
+                  s.replicaCongestedCount));
+        }
+        effectiveMetrics.withPushWorkerStats(workerStats);
+      }
+
       // send CRC32 and num bytes per partition if e2e checks are enabled
       int[] crc32PerPartition =
           pushState.getCRC32PerPartition(shuffleIntegrityCheckEnabled, numPartitions);
@@ -2025,7 +2274,7 @@ public class ShuffleClientImpl extends ShuffleClient {
                   crc32PerPartition,
                   bytesPerPartition,
                   SerdeVersion.V1,
-                  metrics == null ? new MapperMetrics(0L, 0L) : metrics),
+                  effectiveMetrics),
               rpcMaxRetries,
               rpcRetryWait,
               ClassTag$.MODULE$.apply(MapperEndResponse.class));
@@ -2265,6 +2514,11 @@ public class ShuffleClientImpl extends ShuffleClient {
 
   @Override
   public void shutdown() {
+    try {
+      stopReadMetricsReporter();
+    } catch (Throwable ignored) {
+      // Never fail shutdown on reporter cleanup.
+    }
     if (null != reviveManager) {
       reviveManager.close();
     }

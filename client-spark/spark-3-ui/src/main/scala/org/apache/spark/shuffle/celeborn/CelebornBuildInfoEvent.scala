@@ -27,5 +27,7 @@ import org.apache.spark.scheduler.SparkListenerEvent
 private[celeborn] case class CelebornBuildInfoEvent(
     version: String,
     commitId: String,
-    revision: String)
+    revision: String,
+    builtSparkVersion: Option[String] = None,
+    shuffleManagerClass: Option[String] = None)
   extends SparkListenerEvent

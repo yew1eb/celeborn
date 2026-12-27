@@ -1252,6 +1252,10 @@ trait SparkClientProjects {
           s"${moduleName.value}_${scalaBinaryVersion.value}-${version.value}.$extension"
         },
 
+        (assembly / packageOptions) += Package.ManifestAttributes(
+          "Built-With-Spark-Version" -> sparkVersion,
+          "Built-With-Scala-Binary-Version" -> scalaBinaryVersion.value),
+
         (assembly / test) := { },
 
         (assembly / logLevel) := Level.Info,

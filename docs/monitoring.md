@@ -517,3 +517,11 @@ scrape_configs:
 In addition to viewing the metrics, Celeborn also supports [REST API](restapi.md).
 This gives developers an easy way to create new visualizations and monitoring tools for Celeborn and
 also easy for users to get the running status of the service.
+
+## Spark UI
+
+For Spark applications using Celeborn shuffle, Celeborn can also add a **Celeborn** tab to the Spark
+application Web UI and the Spark History Server UI. See [Celeborn Spark UI](developers/sparkui.md) for
+how to enable it and interpret shuffle fetch status, slot assignments, write/read timing and
+per-worker push/fetch cost breakdowns, partition revives, commit results, client/worker health, and
+effective configuration.
