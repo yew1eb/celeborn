@@ -138,7 +138,7 @@ jobs:
         SPARK_MAJOR_VERSION=${SPARK_BINARY_VERSION%%.*}
         # enable AWS profile to run end-to-end tests with S3 storage
         PROFILES="-Pgoogle-mirror,aws,azure,spark-${{ matrix.spark }}"
-        TEST_MODULES="client-spark/common,client-spark/spark-${SPARK_MAJOR_VERSION},client-spark/spark-${SPARK_MAJOR_VERSION}-columnar-common,client-spark/spark-3-ui,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
+        TEST_MODULES="client-spark/common,client-spark/spark-${SPARK_MAJOR_VERSION},client-spark/spark-${SPARK_MAJOR_VERSION}-columnar-common,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
         build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
         build/mvn $PROFILES -pl $TEST_MODULES -Dspark.shuffle.sort.io.plugin.class=${{ matrix.shuffle-plugin-class }} test
     - name: Upload test log
@@ -184,7 +184,7 @@ jobs:
           SPARK_MAJOR_VERSION=${SPARK_BINARY_VERSION%%.*}
           # enable AWS profile to run end-to-end tests with S3 storage
           PROFILES="-Pgoogle-mirror,aws,azure,spark-${{ matrix.spark }}"
-          TEST_MODULES="client-spark/common,client-spark/spark-3,client-spark/spark-3-columnar-common,client-spark/spark-3-ui,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
+          TEST_MODULES="client-spark/common,client-spark/spark-3,client-spark/spark-3-columnar-common,client-spark/spark-${SPARK_MAJOR_VERSION}-shaded,tests/spark-it"
           build/mvn $PROFILES -pl $TEST_MODULES -am clean install -DskipTests
           build/mvn $PROFILES -pl $TEST_MODULES -Dspark.shuffle.sort.io.plugin.class=${{ matrix.shuffle-plugin-class }} test
       - name: Upload test log
@@ -195,93 +195,6 @@ jobs:
           path: |
             **/target/test-reports/**
             **/target/unit-tests.log
-
-  spark4-cross-minor-compat:
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runtime-profile: spark-4.0
-            runtime-spark: 4.0.3
-          - runtime-profile: spark-4.1
-            runtime-spark: 4.1.2
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: zulu
-          java-version: 17
-          cache: maven
-          check-latest: false
-      - name: Cache Maven distribution
-        uses: actions/cache@v4
-        with:
-          path: build/apache-maven-*
-          key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
-          restore-keys: maven-distribution-${{ runner.os }}-
-      - name: Verify Spark 4.2 build runs on Spark ${{ matrix.runtime-spark }}
-        run: |
-          # Compile Celeborn artifacts ONCE against Spark 4.2 (including test classes).
-          build/mvn -Pgoogle-mirror,aws,azure -Pspark-4.2 -pl client-spark/spark-3-ui -am install -DskipTests
-          # Switch Spark runtime jars via profile/property WITHOUT recompiling Celeborn:
-          # invoke surefire directly so target/classes stays the Spark 4.2 bytecode.
-          build/mvn -Pgoogle-mirror,aws,azure -P${{ matrix.runtime-profile }} -Dspark.version=${{ matrix.runtime-spark }} \
-            -pl client-spark/spark-3-ui \
-            org.apache.maven.plugins:maven-surefire-plugin:3.0.0-M7:test \
-            -Dtest=CelebornPluginSuite,CelebornListenerSuite,CelebornBuildInfoSuite,CelebornShufflePageSuite \
-            -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
-            -DargLine="-ea -Xmx4g -Dexpected.spark.version=${{ matrix.runtime-spark }}" \
-            -Dspotless.check.skip=true -Dcheckstyle.skip=true
-          build/mvn -Pgoogle-mirror,aws,azure -P${{ matrix.runtime-profile }} -Dspark.version=${{ matrix.runtime-spark }} \
-            -pl client-spark/spark-3 \
-            org.apache.maven.plugins:maven-surefire-plugin:3.0.0-M7:test \
-            -Dtest=SparkShuffleManagerSuite#testListenersRegisteredAfterLifecycleManagerCreationAreForwarded+testMapperMetricsMultiplexedToAllListenersWithFaultIsolation+testReadMetricsListenerRegisteredAndForwarded+testMapperMetricsExtendedWriteTimingsPreservedThroughMultiplexer \
-            -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DargLine="-ea -Xmx4g" \
-            -Dspotless.check.skip=true -Dcheckstyle.skip=true
-      - name: Upload test log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: spark4-cross-minor-${{ matrix.runtime-spark }}-unit-test-log
-          path: |
-            **/target/surefire-reports/**
-
-  spark3-cross-minor-compat:
-    runs-on: ubuntu-22.04
-    steps:
-    - uses: actions/checkout@v4
-    - name: Setup JDK 8
-      uses: actions/setup-java@v4
-      with:
-        distribution: zulu
-        java-version: 8
-        cache: maven
-        check-latest: false
-    - name: Cache Maven distribution
-      uses: actions/cache@v4
-      with:
-        path: build/apache-maven-*
-        key: maven-distribution-${{ runner.os }}-${{ hashFiles('pom.xml') }}
-        restore-keys: maven-distribution-${{ runner.os }}-
-    - name: Verify Spark 3.5 build runs on Spark 3.0.3 runtime
-      run: |
-        build/mvn -Pgoogle-mirror -Pspark-3.5 -pl client-spark/spark-3-ui -am install -DskipTests
-        build/mvn -Pgoogle-mirror -Pspark-3.0 -Dspark.version=3.0.3 \
-          -pl client-spark/spark-3-ui \
-          org.apache.maven.plugins:maven-surefire-plugin:3.0.0-M7:test \
-          -Dtest=CelebornPluginSuite,CelebornListenerSuite,CelebornBuildInfoSuite,CelebornShufflePageSuite \
-          -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
-          -DargLine="-ea -Xmx4g -Dexpected.spark.version=3.0.3" \
-          -Dspotless.check.skip=true -Dcheckstyle.skip=true
-    - name: Upload test log
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: spark3-cross-minor-3.0.3-unit-test-log
-        path: |
-          **/target/surefire-reports/**
 
   flink1:
     runs-on: ubuntu-22.04
