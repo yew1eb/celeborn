@@ -96,6 +96,57 @@ public class WorkerPartitionReaderSuiteJ {
     firstChunk.release();
   }
 
+  @Test
+  public void testStreamStatsRecordedWithoutBufferLeak() throws Exception {
+    TransportClientFactory factory = mock(TransportClientFactory.class);
+    TransportClient client = mock(TransportClient.class);
+    when(factory.createClient(anyString(), anyInt())).thenReturn(client);
+    when(client.isActive()).thenReturn(true);
+    doAnswer(
+            invocation -> {
+              int index = invocation.getArgument(1);
+              ChunkReceivedCallback cb = invocation.getArgument(3);
+              ByteBuf chunk = Unpooled.buffer(64 + index * 64);
+              chunk.writeZero(64 + index * 64);
+              deliver(cb, index, chunk);
+              return null;
+            })
+        .when(client)
+        .fetchChunk(anyLong(), anyInt(), anyLong(), any(ChunkReceivedCallback.class));
+
+    ReadStreamStats stats = new ReadStreamStats();
+    PartitionLocation loc =
+        new PartitionLocation(0, 0, "localhost", 1, 2, 3, 4, PartitionLocation.Mode.PRIMARY);
+    WorkerPartitionReader r =
+        new WorkerPartitionReader(
+            new CelebornConf(),
+            "app-stats",
+            loc,
+            PbStreamHandler.newBuilder().setStreamId(5L).setNumChunks(2).build(),
+            factory,
+            0,
+            1,
+            0,
+            1,
+            mock(MetricsCallback.class),
+            -1,
+            -1,
+            Optional.empty(),
+            stats);
+
+    ByteBuf out0 = r.next();
+    ByteBuf out1 = r.next();
+    String wKey = loc.getWorker().toUniqueId();
+    assertEquals(2L, stats.getChunkCount());
+    assertEquals(64L + 128L, stats.getWorkerFetchCosts().get(wKey).getBytes());
+    assertTrue(stats.getMaxChunkRttNanos() > 0L);
+    assertEquals(1, out0.refCnt());
+    assertEquals(1, out1.refCnt());
+    out0.release();
+    out1.release();
+    r.close();
+  }
+
   private static void deliver(ChunkReceivedCallback callback, int index, ByteBuf chunk) {
     try {
       callback.onSuccess(index, new NettyManagedBuffer(chunk));

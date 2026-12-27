@@ -20,6 +20,7 @@ package org.apache.spark.shuffle.celeborn;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.apache.spark.*;
@@ -36,7 +37,10 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.client.LifecycleManager;
 import org.apache.celeborn.client.ShuffleClient;
+import org.apache.celeborn.client.listener.ApplicationHealthListener;
+import org.apache.celeborn.client.listener.MapperEndCallback;
 import org.apache.celeborn.client.listener.PartitionReviveListener;
+import org.apache.celeborn.client.listener.ReadMetricsListener;
 import org.apache.celeborn.client.listener.ShuffleAssignmentListener;
 import org.apache.celeborn.client.listener.ShuffleCommitListener;
 import org.apache.celeborn.client.listener.ShuffleMappingListener;
@@ -108,6 +112,11 @@ public class SparkShuffleManager implements ShuffleManager {
   private ShuffleMappingListener shuffleMappingListener;
   private volatile ShuffleRegistrationListener shuffleRegistrationListener;
   private PartitionReviveListener partitionReviveListener;
+  private final Set<MapperEndCallback> mapperMetricsListeners = ConcurrentHashMap.newKeySet();
+  private final Set<ApplicationHealthListener> applicationHealthListeners =
+      ConcurrentHashMap.newKeySet();
+  private final Set<ReadMetricsListener> shuffleReadMetricsListeners =
+      ConcurrentHashMap.newKeySet();
   private ShuffleClient shuffleClient;
   private volatile SortShuffleManager _sortShuffleManager;
   private final ConcurrentHashMap.KeySetView<Integer, Boolean> sortShuffleIds =
@@ -213,21 +222,17 @@ public class SparkShuffleManager implements ShuffleManager {
           if (partitionReviveListener != null) {
             lifecycleManager.registerPartitionReviveListener(partitionReviveListener);
           }
-          // Register only when the UI plugin is opted in, otherwise every map task
-          // posts an event nobody consumes and each one flushes the event log.
+          for (ApplicationHealthListener listener : applicationHealthListeners) {
+            lifecycleManager.registerApplicationHealthListener(listener);
+          }
+          // Register only when the UI plugin is opted in. Multiplex to registered listeners
+          // instead of posting one SparkListenerEvent per map task (each custom event causes
+          // an event log flush/hflush on the event log queue).
           if (SparkUtils.isCelebornPluginEnabled(conf)) {
-            lifecycleManager.registerMapperEndCallback(
-                (shuffleId, mapId, attemptId, metrics) -> {
-                  SparkContext sc = SparkContext$.MODULE$.getActive().getOrElse(() -> null);
-                  if (sc != null) {
-                    sc.listenerBus()
-                        .post(
-                            new CelebornMapperMetricsEvent(
-                                shuffleId,
-                                metrics.uncompressedBytesWritten(),
-                                metrics.compressedBytesWritten()));
-                  }
-                });
+            lifecycleManager.registerMapperEndCallback(this::dispatchMapperEndMetrics);
+            for (ReadMetricsListener listener : shuffleReadMetricsListeners) {
+              lifecycleManager.registerReadMetricsListener(listener);
+            }
           }
           if (celebornConf.clientStageRerunEnabled()) {
             MapOutputTrackerMaster mapOutputTracker =
@@ -606,6 +611,9 @@ public class SparkShuffleManager implements ShuffleManager {
   /** Registers a listener for the LifecycleManager, which is created on the first shuffle. */
   public synchronized void registerShuffleAssignmentListener(ShuffleAssignmentListener listener) {
     shuffleAssignmentListener = listener;
+    if (listener != null && lifecycleManager != null) {
+      lifecycleManager.registerShuffleAssignmentListener(listener);
+    }
   }
 
   public synchronized void registerShuffleMappingListener(ShuffleMappingListener listener) {
@@ -639,6 +647,57 @@ public class SparkShuffleManager implements ShuffleManager {
   /** Registers a listener for the LifecycleManager, which is created on the first shuffle. */
   public synchronized void registerPartitionReviveListener(PartitionReviveListener listener) {
     partitionReviveListener = listener;
+    if (listener != null && lifecycleManager != null) {
+      lifecycleManager.registerPartitionReviveListener(listener);
+    }
+  }
+
+  void dispatchMapperEndMetrics(
+      int shuffleId,
+      int mapId,
+      int attemptId,
+      org.apache.celeborn.common.protocol.message.ControlMessages.MapperMetrics metrics) {
+    for (MapperEndCallback listener : mapperMetricsListeners) {
+      try {
+        listener.onMapperEnd(shuffleId, mapId, attemptId, metrics);
+      } catch (Exception e) {
+        logger.warn("Failed to notify mapper end metrics listener.", e);
+      }
+    }
+  }
+
+  /** Registers a listener to receive accepted MapperEnd metrics without per-task event posts. */
+  public void registerMapperMetricsListener(MapperEndCallback listener) {
+    if (listener != null) {
+      mapperMetricsListeners.add(listener);
+    }
+  }
+
+  /** Registers a listener to receive application heartbeat and worker health snapshots. */
+  public void registerApplicationHealthListener(ApplicationHealthListener listener) {
+    if (listener != null) {
+      applicationHealthListeners.add(listener);
+      LifecycleManager lm;
+      synchronized (this) {
+        lm = lifecycleManager;
+      }
+      if (lm != null) {
+        lm.registerApplicationHealthListener(listener);
+      }
+    }
+  }
+
+  public void registerShuffleReadMetricsListener(ReadMetricsListener listener) {
+    if (listener != null) {
+      shuffleReadMetricsListeners.add(listener);
+      LifecycleManager lm;
+      synchronized (this) {
+        lm = lifecycleManager;
+      }
+      if (lm != null) {
+        lm.registerReadMetricsListener(listener);
+      }
+    }
   }
 
   // for testing

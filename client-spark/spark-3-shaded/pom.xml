@@ -103,6 +103,12 @@
           </filters>
           <transformers>
             <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"></transformer>
+            <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+              <manifestEntries>
+                <Built-With-Spark-Version>${spark.version}</Built-With-Spark-Version>
+                <Built-With-Scala-Binary-Version>${scala.binary.version}</Built-With-Scala-Binary-Version>
+              </manifestEntries>
+            </transformer>
           </transformers>
         </configuration>
       </plugin>
@@ -151,7 +157,8 @@
                 <echo message="deleting META-INF/native-image folder"></echo>
                 <delete dir="${project.build.directory}/unpacked/META-INF/native-image"></delete>
                 <echo message="repackaging netty jar"></echo>
-                <jar basedir="${project.build.directory}/unpacked" destfile="${project.build.directory}/${artifactId}-${version}.jar"></jar>
+                <!-- Preserve the shade-generated manifest (including Built-With-* entries) when repackaging. -->
+                <jar basedir="${project.build.directory}/unpacked" destfile="${project.build.directory}/${artifactId}-${version}.jar" manifest="${project.build.directory}/unpacked/META-INF/MANIFEST.MF"></jar>
               </target>
             </configuration>
           </execution>

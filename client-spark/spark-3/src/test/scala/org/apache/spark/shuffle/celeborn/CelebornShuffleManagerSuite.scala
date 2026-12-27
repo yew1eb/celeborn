@@ -187,4 +187,119 @@ class SparkShuffleManagerSuite extends Logging {
         Assert.fail()
     }
   }
+
+  @junit.Test
+  def testListenersRegisteredAfterLifecycleManagerCreationAreForwarded(): Unit = {
+    val manager = new SparkShuffleManager(new SparkConf(false), true)
+    val lm = org.mockito.Mockito.mock(classOf[org.apache.celeborn.client.LifecycleManager])
+    val field = classOf[SparkShuffleManager].getDeclaredField("lifecycleManager")
+    field.setAccessible(true)
+    field.set(manager, lm)
+
+    val assignment = new org.apache.celeborn.client.listener.ShuffleAssignmentListener {
+      override def onShuffleAssigned(
+          id: Int,
+          appId: Int,
+          slots: java.util.Map[String, Integer]): Unit = {}
+    }
+    val revive = new org.apache.celeborn.client.listener.PartitionReviveListener {
+      override def onPartitionsRevived(
+          id: Int,
+          appId: Int,
+          revives: java.util.Map[
+            String,
+            java.util.Map[org.apache.celeborn.common.protocol.message.StatusCode, Integer]])
+          : Unit = {}
+    }
+    val health = new org.apache.celeborn.client.listener.ApplicationHealthListener {
+      override def onApplicationHealth(
+          snapshot: org.apache.celeborn.client.listener.ApplicationHealthSnapshot): Unit = {}
+    }
+    manager.registerShuffleAssignmentListener(assignment)
+    manager.registerPartitionReviveListener(revive)
+    manager.registerApplicationHealthListener(health)
+
+    org.mockito.Mockito.verify(lm).registerShuffleAssignmentListener(assignment)
+    org.mockito.Mockito.verify(lm).registerPartitionReviveListener(revive)
+    org.mockito.Mockito.verify(lm).registerApplicationHealthListener(health)
+  }
+
+  @junit.Test
+  def testMapperMetricsMultiplexedToAllListenersWithFaultIsolation(): Unit = {
+    val manager = new SparkShuffleManager(new SparkConf(false), true)
+    val received = new java.util.ArrayList[String]()
+    manager.registerMapperMetricsListener(
+      new org.apache.celeborn.client.listener.MapperEndCallback {
+        override def onMapperEnd(
+            shuffleId: Int,
+            mapId: Int,
+            attemptId: Int,
+            metrics: org.apache.celeborn.common.protocol.message.ControlMessages.MapperMetrics)
+            : Unit =
+          throw new RuntimeException("boom")
+      })
+    val good = new org.apache.celeborn.client.listener.MapperEndCallback {
+      override def onMapperEnd(
+          shuffleId: Int,
+          mapId: Int,
+          attemptId: Int,
+          metrics: org.apache.celeborn.common.protocol.message.ControlMessages.MapperMetrics)
+          : Unit = {
+        received.synchronized {
+          received.add(s"$shuffleId-$mapId-$attemptId-${metrics.uncompressedBytesWritten}-${metrics.compressedBytesWritten}")
+        }
+      }
+    }
+    manager.registerMapperMetricsListener(good)
+    manager.registerMapperMetricsListener(good) // duplicate registration must be deduplicated
+    manager.dispatchMapperEndMetrics(
+      5,
+      3,
+      1,
+      new org.apache.celeborn.common.protocol.message.ControlMessages.MapperMetrics(100L, 40L))
+    Assert.assertEquals(1, received.size())
+    Assert.assertEquals("5-3-1-100-40", received.get(0))
+  }
+
+  @junit.Test
+  def testReadMetricsListenerRegisteredAndForwarded(): Unit = {
+    val manager = new SparkShuffleManager(new SparkConf(false), true)
+    val listener = new org.apache.celeborn.client.listener.ReadMetricsListener {
+      override def onShuffleReadMetrics(
+          batch: org.apache.celeborn.client.listener.ShuffleReadMetricsBatch): Unit = {}
+    }
+    // LM not yet created: stored in local set without throwing.
+    manager.registerShuffleReadMetricsListener(listener)
+
+    val lm = org.mockito.Mockito.mock(classOf[org.apache.celeborn.client.LifecycleManager])
+    val field = classOf[SparkShuffleManager].getDeclaredField("lifecycleManager")
+    field.setAccessible(true)
+    field.set(manager, lm)
+    // LM already created: forwarded immediately to LM.
+    manager.registerShuffleReadMetricsListener(listener)
+    org.mockito.Mockito.verify(lm).registerReadMetricsListener(listener)
+  }
+
+  @junit.Test
+  def testMapperMetricsExtendedWriteTimingsPreservedThroughMultiplexer(): Unit = {
+    val manager = new SparkShuffleManager(new SparkConf(false), true)
+    val seen = new java.util.concurrent.atomic.AtomicLong(0L)
+    manager.registerMapperMetricsListener(
+      new org.apache.celeborn.client.listener.MapperEndCallback {
+        override def onMapperEnd(
+            shuffleId: Int,
+            mapId: Int,
+            attemptId: Int,
+            metrics: org.apache.celeborn.common.protocol.message.ControlMessages.MapperMetrics)
+            : Unit = {
+          seen.set(metrics.serializeTimeNanos + metrics.copyTimeNanos + metrics.maxPushRttNanos)
+        }
+      })
+    val m = new org.apache.celeborn.common.protocol.message.ControlMessages.MapperMetrics(10L, 5L)
+      .withSerializeTimeNanos(100L)
+      .withCopyTimeNanos(20L)
+      .withMaxPushRttNanos(3000L)
+    manager.dispatchMapperEndMetrics(1, 2, 0, m)
+    Assert.assertEquals(3120L, seen.get())
+  }
 }

@@ -656,4 +656,266 @@ class CelebornListenerSuite {
     store.write(serializer.deserialize(serializer.serialize(empty), classOf[WorkerRevivesUIData]))
     assertEquals(Some(empty), statusStore.workerRevives())
   }
+
+  @Test
+  def perShuffleRevivesTrackedAlongsideWorkerTotals(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onOtherEvent(CelebornPartitionReviveEvent(
+      10,
+      3,
+      Map("w1" -> Map("SOFT_SPLIT" -> 2), "w2" -> Map("PUSH_DATA_TIMEOUT_REPLICA" -> 1))))
+    listener.onOtherEvent(CelebornPartitionReviveEvent(
+      10,
+      3,
+      Map("w1" -> Map("HARD_SPLIT" -> 1))))
+    listener.onOtherEvent(CelebornPartitionReviveEvent(
+      11,
+      4,
+      Map("w1" -> Map("SOFT_SPLIT" -> 3))))
+    // Reporting marker must not create an empty per-shuffle row.
+    listener.onOtherEvent(CelebornPartitionReviveReportingEvent())
+
+    val byShuffle = statusStore.shuffleRevives().map(r => r.shuffleId -> r).toMap
+    assertEquals(Set(10, 11), byShuffle.keySet)
+    val s10 = byShuffle(10)
+    assertEquals(3, s10.appShuffleId)
+    assertEquals(4L, s10.totalRevives)
+    assertEquals(2L, s10.softSplits)
+    assertEquals(1L, s10.hardSplits)
+    assertEquals(1L, s10.otherFailures)
+    assertEquals(2, s10.workerRevives.size)
+    assertEquals(2L, s10.workerRevives("w1")("SOFT_SPLIT").toLong)
+    assertEquals(3L, byShuffle(11).softSplits)
+
+    // App-level worker aggregation matches previous behavior.
+    assertEquals(6, statusStore.workerRevives().get.workerRevives("w1").values.sum)
+
+    // KVStore serializer round trip for new classes.
+    val serializer = new KVStoreScalaSerializer()
+    val restored = serializer.deserialize(serializer.serialize(s10), classOf[ShuffleReviveUIData])
+    assertEquals(s10, restored)
+  }
+
+  @Test
+  def activeWorkerSlotsReleasedOnRetireWhileLifetimeAccumulates(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(1, 10, Map("w1" -> 4, "w2" -> 2)))
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(2, 20, Map("w1" -> 3)))
+    assertEquals(Map("w1" -> 7, "w2" -> 2), statusStore.activeWorkerSlots())
+
+    // Normal unregister retires physical shuffle 1 and releases its active slots only.
+    listener.onOtherEvent(CelebornShuffleFetchStatusEvent(
+      10,
+      1,
+      UNAVAILABLE,
+      reason = org.apache.celeborn.client.listener.ShuffleMappingReason.NORMAL_UNREGISTER))
+    assertEquals(Map("w1" -> 3), statusStore.activeWorkerSlots())
+    assertEquals(7, statusStore.workerSlots().workerSlots("w1"))
+    assertEquals(2, statusStore.workerSlots().workerSlots("w2"))
+
+    // Retiring again is idempotent and must not drive slots negative.
+    listener.onOtherEvent(CelebornShuffleFetchStatusEvent(
+      10,
+      1,
+      UNAVAILABLE,
+      reason = org.apache.celeborn.client.listener.ShuffleMappingReason.NORMAL_UNREGISTER))
+    assertEquals(Map("w1" -> 3), statusStore.activeWorkerSlots())
+  }
+
+  @Test
+  def shuffleTaskDurationExcludesPureComputeTasksAndAccessKeyUnderscoreRedacted(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onTaskEnd(newTaskEnd(100L, 10L, 1L, 20L))
+    // Pure compute task: zero shuffle write/read metrics.
+    listener.onTaskEnd(newTaskEnd(0L, 0L, 0L, 80L))
+    listener.flush()
+    val agg = statusStore.aggregatedTaskInfo()
+    assertEquals(100L, agg.taskDurationMs)
+    assertEquals(20L, agg.shuffleTaskDurationMs)
+
+    listener.onEnvironmentUpdate(envUpdate(
+      "spark.celeborn.storage.oss.access_key" -> "underscore-key",
+      "spark.shuffle.manager" -> "org.apache.spark.shuffle.celeborn.SparkShuffleManager"))
+    val props = statusStore.celebornProperties().info.toMap
+    assertEquals(Utils.REDACTION_REPLACEMENT_TEXT, props("spark.celeborn.storage.oss.access_key"))
+    assertTrue(props.contains("spark.shuffle.manager"))
+  }
+
+  private def samplePerfEvent(
+      shuffleId: Int = 10,
+      appShuffleId: Int = Int.MinValue,
+      serializeNs: Long = 1000L,
+      maxPushRttNs: Long = 500L,
+      readBytes: Long = 2048L): CelebornShufflePerfBatchEvent = {
+    CelebornShufflePerfBatchEvent(
+      timestampMs = 100L,
+      collectionEnabled = true,
+      writeTotals = ShuffleWriteTimingTotals(
+        serializeTimeNs = serializeNs,
+        copyTimeNs = 200L,
+        queueWaitTimeNs = 300L,
+        maxPushRttNs = maxPushRttNs),
+      writeItems = Seq(ShuffleWriteTimingItem(
+        shuffleId,
+        appShuffleId,
+        ShuffleWriteTimingTotals(serializeTimeNs = serializeNs, maxPushRttNs = maxPushRttNs))),
+      pushWorkers = Seq(WorkerPushStatItem(
+        workerId = "w1:1:2:3:4",
+        pushCount = 5L,
+        pushBytes = 4096L,
+        totalPushRttNs = 600L)),
+      readTotals = ShuffleReadTimingTotals(
+        chunkWaitTimeNs = 700L,
+        decompressTimeNs = 80L,
+        copyTimeNs = 20L,
+        slowChunkCount = 2L,
+        maxChunkRttNs = maxPushRttNs),
+      readItems = Seq(ShuffleReadStatItem(
+        shuffleId,
+        appShuffleId = 2,
+        readBytes = readBytes,
+        chunkCount = 4L,
+        chunkWaitTimeNs = 700L,
+        decompressTimeNs = 80L,
+        copyTimeNs = 20L)),
+      fetchWorkers = Seq(WorkerFetchStatItem(
+        workerId = "w1:1:2:3:4",
+        chunkCount = 4L,
+        fetchBytes = 4096L,
+        totalRttNs = 800L,
+        maxRttNs = 300L)))
+  }
+
+  @Test
+  def perfBatchSnapshotsOverwriteIdempotentlyWithoutDoubleCounting(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf())
+
+    listener.onOtherEvent(samplePerfEvent())
+    listener.onOtherEvent(samplePerfEvent(
+      serializeNs = 5000L,
+      maxPushRttNs = 1200L,
+      readBytes = 8192L))
+
+    val wt = statusStore.shuffleWriteTimingTotals().get
+    // Cumulative snapshot overwrites: 5000 not 1000+5000; maxPushRtt 1200.
+    assertEquals(5000L, wt.serializeTimeNs)
+    assertEquals(1200L, wt.maxPushRttNs)
+    assertEquals(1200L, statusStore.shuffleReadTimingTotals().get.maxChunkRttNs)
+    assertEquals(1, statusStore.shufflePerfWrites().size)
+    assertEquals(5000L, statusStore.shufflePerfWrites()(10).totals.serializeTimeNs)
+    assertEquals(8192L, statusStore.shufflePerfReads()(10).readBytes)
+    assertEquals(1, statusStore.workerPushCosts().size)
+    assertEquals(5L, statusStore.workerPushCosts().head.pushCount)
+    assertEquals(1, statusStore.workerFetchCosts().size)
+    assertEquals(800L, statusStore.workerFetchCosts().head.totalRttNs)
+  }
+
+  @Test
+  def perfBatchRespectsPluginOptInAndDisabledFlag(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf(), requirePluginOptIn = true)
+
+    listener.onOtherEvent(samplePerfEvent())
+    assertEquals(None, statusStore.shuffleWriteTimingTotals())
+    assertEquals(0, statusStore.shufflePerfWrites().size)
+
+    listener.onOtherEvent(CelebornBuildInfoEvent("v", "c", "r"))
+    listener.onOtherEvent(CelebornShufflePerfBatchEvent(
+      timestampMs = 1L,
+      collectionEnabled = false))
+    assertEquals(Some(false), statusStore.shufflePerfMeta().map(_.collectionEnabled))
+    assertEquals(None, statusStore.shuffleWriteTimingTotals())
+
+    listener.onOtherEvent(samplePerfEvent())
+    assertTrue(statusStore.shuffleWriteTimingTotals().isDefined)
+  }
+
+  @Test
+  def perShufflePerfSeparatesPhysicalShufflesAndResolvesAppShuffleId(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf())
+    // Two physical shuffles (10 and 11) mapped to the same Spark appShuffleId 2 (stage rerun).
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(10, 2, Map("w1:1:2:3:4" -> 2)))
+    listener.onOtherEvent(CelebornShuffleAssignmentEvent(11, 2, Map("w1:1:2:3:4" -> 2)))
+
+    val e1 = samplePerfEvent(shuffleId = 10, appShuffleId = Int.MinValue)
+      .copy(readItems = Seq(ShuffleReadStatItem(10, 2, 100L, 1L, 10L, 5L, 2L)))
+    val e2 = samplePerfEvent(shuffleId = 11, appShuffleId = Int.MinValue, serializeNs = 777L)
+      .copy(readItems = Seq(ShuffleReadStatItem(11, 2, 200L, 2L, 20L, 6L, 3L)))
+    listener.onOtherEvent(e1)
+    listener.onOtherEvent(e2)
+
+    val writes = statusStore.shufflePerfWrites()
+    assertEquals(Set(10, 11), writes.keySet)
+    assertEquals(2, writes(10).appShuffleId)
+    assertEquals(2, writes(11).appShuffleId)
+    assertEquals(777L, writes(11).totals.serializeTimeNs)
+    assertEquals(Set(10, 11), statusStore.shufflePerfReads().keySet)
+  }
+
+  @Test
+  def perfRowsTrimmedByRetainedStagesWhileGlobalTotalsSurvive(): Unit = {
+    val store = new InMemoryStore()
+    val statusStore = new CelebornStatusStore(store)
+    val listener = new CelebornListener(store, new SparkConf().set(MAX_RETAINED_STAGES, 2))
+
+    (1 to 5).foreach { i =>
+      listener.onOtherEvent(samplePerfEvent(shuffleId = i, serializeNs = i * 1000L))
+    }
+    val writes = statusStore.shufflePerfWrites()
+    assertEquals(2, writes.size)
+    assertEquals(Set(4, 5), writes.keySet)
+    val reads = statusStore.shufflePerfReads()
+    assertEquals(2, reads.size)
+    // Last snapshot's global totals remain stored independently of per-shuffle trimming.
+    assertEquals(5000L, statusStore.shuffleWriteTimingTotals().get.serializeTimeNs)
+  }
+
+  @Test
+  def perfUIDataRoundTripsThroughKVStoreScalaSerializer(): Unit = {
+    val serializer = new KVStoreScalaSerializer()
+    val e = samplePerfEvent()
+
+    val wt = ShuffleWriteTimingTotalsUIData(e.writeTotals)
+    assertEquals(
+      wt,
+      serializer.deserialize(serializer.serialize(wt), classOf[ShuffleWriteTimingTotalsUIData]))
+    val rt = ShuffleReadTimingTotalsUIData(e.readTotals)
+    assertEquals(
+      rt,
+      serializer.deserialize(serializer.serialize(rt), classOf[ShuffleReadTimingTotalsUIData]))
+    val pw = ShufflePerfWriteUIData(10, 2, e.writeTotals, 1L)
+    assertEquals(
+      pw,
+      serializer.deserialize(serializer.serialize(pw), classOf[ShufflePerfWriteUIData]))
+    val pr = ShufflePerfReadUIData(10, 2, 100L, 4L, 10L, 20L, 30L, 1L)
+    assertEquals(
+      pr,
+      serializer.deserialize(serializer.serialize(pr), classOf[ShufflePerfReadUIData]))
+    val push = WorkerPushCostUIData("w:1:2:3:4", 3L, 100L, 300L, 1L, "err <x>", 1L, 2L)
+    assertEquals(
+      push,
+      serializer.deserialize(serializer.serialize(push), classOf[WorkerPushCostUIData]))
+    val fetch = WorkerFetchCostUIData("w:1:2:3:4", 3L, 100L, 300L, 400L)
+    assertEquals(
+      fetch,
+      serializer.deserialize(serializer.serialize(fetch), classOf[WorkerFetchCostUIData]))
+    val meta = ShufflePerfMetaUIData(false)
+    assertEquals(
+      meta,
+      serializer.deserialize(serializer.serialize(meta), classOf[ShufflePerfMetaUIData]))
+  }
 }

@@ -74,6 +74,8 @@ public class SortBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
 
   private final SortBasedPusher pusher;
   private long peakMemoryUsedBytes = 0;
+  private long serializeTimeNanos = 0L;
+  private long copyTimeNanos = 0L;
 
   private final OpenByteArrayOutputStream serBuffer;
   private final SerializationStream serOutputStream;
@@ -282,12 +284,17 @@ public class SortBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
       if (serializedRecordSize > pushBufferMaxSize) {
         byte[] giantBuffer = new byte[serializedRecordSize];
         Platform.putInt(giantBuffer, Platform.BYTE_ARRAY_OFFSET, Integer.reverseBytes(rowSize));
-        Platform.copyMemory(
-            row.getBaseObject(),
-            row.getBaseOffset(),
-            giantBuffer,
-            Platform.BYTE_ARRAY_OFFSET + 4,
-            rowSize);
+        long copyStart = System.nanoTime();
+        try {
+          Platform.copyMemory(
+              row.getBaseObject(),
+              row.getBaseOffset(),
+              giantBuffer,
+              Platform.BYTE_ARRAY_OFFSET + 4,
+              rowSize);
+        } finally {
+          copyTimeNanos += System.nanoTime() - copyStart;
+        }
         pushGiantRecord(partitionId, giantBuffer, serializedRecordSize);
       } else {
         boolean success =
@@ -321,9 +328,14 @@ public class SortBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
       final K key = record._1();
       final int partitionId = partitioner.getPartition(key);
       serBuffer.reset();
-      serOutputStream.writeKey(key, OBJECT_CLASS_TAG);
-      serOutputStream.writeValue(record._2(), OBJECT_CLASS_TAG);
-      serOutputStream.flush();
+      long serStart = System.nanoTime();
+      try {
+        serOutputStream.writeKey(key, OBJECT_CLASS_TAG);
+        serOutputStream.writeValue(record._2(), OBJECT_CLASS_TAG);
+        serOutputStream.flush();
+      } finally {
+        serializeTimeNanos += System.nanoTime() - serStart;
+      }
 
       final int serializedRecordSize = serBuffer.size();
       assert (serializedRecordSize > 0);
@@ -420,8 +432,10 @@ public class SortBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
         numMappers,
         numPartitions,
         new MapperMetrics(
-            pusher.getUncompressedBytesWritten() + giantRecordBytesWritten,
-            SparkCommonUtils.sumLongAdders(mapStatusLengths)));
+                pusher.getUncompressedBytesWritten() + giantRecordBytesWritten,
+                SparkCommonUtils.sumLongAdders(mapStatusLengths))
+            .withSerializeTimeNanos(serializeTimeNanos)
+            .withCopyTimeNanos(copyTimeNanos));
     writeMetrics.incWriteTime(System.nanoTime() - waitStartTime);
   }
 

@@ -223,7 +223,9 @@ function build_spark_client {
 
   mkdir -p "$DIST_DIR/spark"
 
-  ## Copy spark client jars
+  ## Copy spark client jar. Only remove the same Spark major's jar so a release tarball can
+  ## bundle both spark-3 and spark-4 clients, without keeping stale duplicates of one major.
+  rm -f "$DIST_DIR"/spark/celeborn-client-spark-${SPARK_MAJOR_VERSION}-shaded_*.jar 2>/dev/null || true
   cp "$PROJECT_DIR"/client-spark/spark-$SPARK_MAJOR_VERSION-shaded/target/celeborn-client-spark-${SPARK_MAJOR_VERSION}-shaded_$SCALA_VERSION-$VERSION.jar "$DIST_DIR/spark/"
 }
 
@@ -366,9 +368,25 @@ function sbt_build_client {
   # build the shaded jar
   $SBT $PROFILE "clean;$CLIENT_PROJECT/assembly"
 
-  PROFILE_PREFIX=$(echo "$PROFILE" | cut -d'-' -f2)
-  CLIENT_SUB_DIR="${PROFILE_PREFIX:1}"
+  case "$PROFILE" in
+    -Pspark*) CLIENT_SUB_DIR="spark" ;;
+    -Pflink*) CLIENT_SUB_DIR="flink" ;;
+    -Pmr*) CLIENT_SUB_DIR="mr" ;;
+    -Ptez*) CLIENT_SUB_DIR="tez" ;;
+    *)
+      CLIENT_SUB_DIR="${PROFILE#-P}"
+      CLIENT_SUB_DIR="${CLIENT_SUB_DIR%%[-.]*}"
+      ;;
+  esac
   mkdir -p "$DIST_DIR/$CLIENT_SUB_DIR"
+  if [ "$CLIENT_SUB_DIR" == "spark" ]; then
+    # Remove only the same Spark major's jar so spark-3 and spark-4 clients coexist in a release.
+    # sbt's assemblyJarName is celeborn-client-spark-<major>-shaded_<scalaBinaryVersion>-<version>.jar.
+    SPARK_MAJOR="$(basename "$ASSEMBLY_OUTPUT_PATH" | sed -E 's/celeborn-client-spark-([0-9]+)-shaded_.*/\1/')"
+    if [ -n "$SPARK_MAJOR" ] && [ "$SPARK_MAJOR" != "$(basename "$ASSEMBLY_OUTPUT_PATH")" ]; then
+      rm -f "$DIST_DIR"/spark/celeborn-client-spark-${SPARK_MAJOR}-shaded_*.jar 2>/dev/null || true
+    fi
+  fi
   cp "$ASSEMBLY_OUTPUT_PATH" "$DIST_DIR/$CLIENT_SUB_DIR/"
 }
 
@@ -380,9 +398,9 @@ if [ "$SBT_ENABLED" == "true" ]; then
     sbt_build_client -Pspark-3.4
     sbt_build_client -Pspark-3.5
     export JAVA_HOME=$JAVA17_HOME
-    sbt_build_client -Pspark-4.0
-    sbt_build_client -Pspark-4.1
-    sbt_build_client -Pspark-4.2
+    # Produce one cross-minor-compatible Spark 4 jar; set CELEBORN_SPARK4_PROFILE to override the profile.
+    echo "Building a single cross-minor-compatible Spark 4 shaded jar using profile ${CELEBORN_SPARK4_PROFILE:--Pspark-4.2} (override with CELEBORN_SPARK4_PROFILE)."
+    sbt_build_client "${CELEBORN_SPARK4_PROFILE:--Pspark-4.2}"
     export JAVA_HOME=$JAVA8_HOME
     sbt_build_client -Pflink-1.18
     sbt_build_client -Pflink-1.19
@@ -423,9 +441,9 @@ else
     build_spark_client -Pspark-3.4
     build_spark_client -Pspark-3.5
     export JAVA_HOME=$JAVA17_HOME
-    build_spark_client -Pspark-4.0
-    build_spark_client -Pspark-4.1
-    build_spark_client -Pspark-4.2
+    # Produce one cross-minor-compatible Spark 4 jar; set CELEBORN_SPARK4_PROFILE to override the profile.
+    echo "Building a single cross-minor-compatible Spark 4 shaded jar using profile ${CELEBORN_SPARK4_PROFILE:--Pspark-4.2} (override with CELEBORN_SPARK4_PROFILE)."
+    build_spark_client "${CELEBORN_SPARK4_PROFILE:--Pspark-4.2}"
     export JAVA_HOME=$JAVA8_HOME
     build_flink_client -Pflink-1.18
     build_flink_client -Pflink-1.19

@@ -49,8 +49,13 @@ private[celeborn] case class CelebornShuffleFetchStatusEvent(
     appShuffleId: Int,
     shuffleId: Int,
     status: FetchStatus,
-    fromReducerResponse: Boolean = false) extends SparkListenerEvent
+    fromReducerResponse: Boolean = false,
+    reason: String = "") extends SparkListenerEvent
 
+/**
+ * @deprecated Invalidation now flows through `CelebornShuffleFetchStatusEvent` with a reason.
+ *             Retained for backward compatibility with previously serialized event logs.
+ */
 private[celeborn] case class CelebornShuffleInvalidatedEvent(
     appShuffleId: Int,
     shuffleId: Int) extends SparkListenerEvent

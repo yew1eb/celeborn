@@ -36,6 +36,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.celeborn.client.read.CelebornInputStream;
 import org.apache.celeborn.client.read.MetricsCallback;
+import org.apache.celeborn.client.read.ReadStreamStats;
 import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.exception.CelebornIOException;
@@ -391,6 +392,20 @@ public abstract class ShuffleClient {
       throws IOException {
     mapperEnd(shuffleId, mapId, attemptId, numMappers, numPartitions);
   }
+
+  /**
+   * Whether extended stream read metrics are collected for this client. Default is false so
+   * external ShuffleClient subclasses and DummyShuffleClient incur zero read-stat overhead.
+   */
+  public boolean isReadMetricsEnabled() {
+    return false;
+  }
+
+  /**
+   * Non-blocking hook invoked once when an input stream closes. Implementations must only merge
+   * stats into memory (never perform synchronous RPCs on the stream close path). Default is no-op.
+   */
+  public void reportReadMetrics(int appShuffleId, int shuffleId, ReadStreamStats stats) {}
 
   public abstract void readReducerPartitionEnd(
       int shuffleId, int partitionId, int startMapIndex, int endMapIndex, int crc32, long bytes)

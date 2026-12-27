@@ -87,6 +87,8 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
 
   private final LongAdder[] mapStatusLengths;
   protected long tmpRecordsWritten = 0;
+  private long serializeTimeNanos = 0L;
+  private long copyTimeNanos = 0L;
 
   private final SendBufferPool sendBufferPool;
 
@@ -232,7 +234,7 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
       if (serializedRecordSize > PUSH_BUFFER_MAX_SIZE) {
         byte[] giantBuffer = new byte[serializedRecordSize];
         Platform.putInt(giantBuffer, Platform.BYTE_ARRAY_OFFSET, Integer.reverseBytes(rowSize));
-        Platform.copyMemory(
+        copyMemoryTimed(
             row.getBaseObject(),
             row.getBaseOffset(),
             giantBuffer,
@@ -243,7 +245,7 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
         int offset = getOrUpdateOffset(partitionId, serializedRecordSize);
         byte[] buffer = getOrCreateBuffer(partitionId);
         Platform.putInt(buffer, Platform.BYTE_ARRAY_OFFSET + offset, Integer.reverseBytes(rowSize));
-        Platform.copyMemory(
+        copyMemoryTimed(
             row.getBaseObject(),
             row.getBaseOffset(),
             buffer,
@@ -263,9 +265,14 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
       final K key = record._1();
       final int partitionId = partitioner.getPartition(key);
       serBuffer.reset();
-      serOutputStream.writeKey(key, OBJECT_CLASS_TAG);
-      serOutputStream.writeValue(record._2(), OBJECT_CLASS_TAG);
-      serOutputStream.flush();
+      long serStart = System.nanoTime();
+      try {
+        serOutputStream.writeKey(key, OBJECT_CLASS_TAG);
+        serOutputStream.writeValue(record._2(), OBJECT_CLASS_TAG);
+        serOutputStream.flush();
+      } finally {
+        serializeTimeNanos += System.nanoTime() - serStart;
+      }
 
       final int serializedRecordSize = serBuffer.size();
       assert (serializedRecordSize > 0);
@@ -275,10 +282,25 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
       } else {
         int offset = getOrUpdateOffset(partitionId, serializedRecordSize);
         byte[] buffer = getOrCreateBuffer(partitionId);
-        System.arraycopy(serBuffer.getBuf(), 0, buffer, offset, serializedRecordSize);
+        long copyStart = System.nanoTime();
+        try {
+          System.arraycopy(serBuffer.getBuf(), 0, buffer, offset, serializedRecordSize);
+        } finally {
+          copyTimeNanos += System.nanoTime() - copyStart;
+        }
         sendOffsets[partitionId] = offset + serializedRecordSize;
       }
       tmpRecordsWritten++;
+    }
+  }
+
+  private void copyMemoryTimed(
+      Object src, long srcOffset, byte[] dst, long dstOffset, long length) {
+    long copyStart = System.nanoTime();
+    try {
+      Platform.copyMemory(src, srcOffset, dst, dstOffset, length);
+    } finally {
+      copyTimeNanos += System.nanoTime() - copyStart;
     }
   }
 
@@ -412,7 +434,9 @@ public class HashBasedShuffleWriter<K, V, C> extends ShuffleWriter<K, V> {
         numMappers,
         numPartitions,
         new MapperMetrics(
-            uncompressedBytesWritten, SparkCommonUtils.sumLongAdders(mapStatusLengths)));
+                uncompressedBytesWritten, SparkCommonUtils.sumLongAdders(mapStatusLengths))
+            .withSerializeTimeNanos(serializeTimeNanos)
+            .withCopyTimeNanos(copyTimeNanos));
     writeMetrics.incWriteTime(System.nanoTime() - waitStartTime);
 
     BlockManagerId bmId = SparkEnv.get().blockManager().shuffleServerId();

@@ -111,8 +111,11 @@ upload_nexus_staging() {
   ${PROJECT_DIR}/build/sbt -Pspark-3.4 ++2.13.8 "clean;celeborn-client-spark-3-shaded/publishSigned"
 
   export JAVA_HOME=$JAVA17_HOME
-  echo "Deploying celeborn-client-spark-4-shaded_2.13"
-  ${PROJECT_DIR}/build/sbt -Pspark-4.2 "clean;celeborn-client-spark-4-shaded/publishSigned"
+  # The single published Spark 4 jar supports Spark 4.0/4.1/4.2 via cross-minor compatibility
+  # bridges verified in CI. Set CELEBORN_SPARK4_PROFILE to override the build profile.
+  local spark4_profile="${CELEBORN_SPARK4_PROFILE:--Pspark-4.2}"
+  echo "Deploying celeborn-client-spark-4-shaded_2.13 (profile ${spark4_profile}, supports Spark 4.0/4.1/4.2)"
+  ${PROJECT_DIR}/build/sbt "$spark4_profile" "clean;celeborn-client-spark-4-shaded/publishSigned"
   export JAVA_HOME=$JAVA8_HOME
 
   echo "Deploying celeborn-client-flink-1.18-shaded_2.12"

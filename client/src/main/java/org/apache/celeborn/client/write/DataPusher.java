@@ -170,6 +170,7 @@ public class DataPusher {
   private byte[] addTask(int partitionId, byte[] buffer, int size, boolean swapBuffer)
       throws IOException, InterruptedException {
     client.computeBatchCRC(shuffleId, mapId, attemptId, partitionId, buffer, 0, size);
+    final long queueWaitStartNanos = System.nanoTime();
     try {
       PushTask task = null;
       while (task == null) {
@@ -199,6 +200,8 @@ public class DataPusher {
       logger.error("DataPusher thread interrupted while adding push task.");
       pushThread.interrupt();
       throw e;
+    } finally {
+      pushState.addQueueWaitTimeNanos(System.nanoTime() - queueWaitStartNanos);
     }
   }
 

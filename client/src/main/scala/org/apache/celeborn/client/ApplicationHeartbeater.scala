@@ -19,9 +19,11 @@ package org.apache.celeborn.client
 
 import java.util
 import java.util.concurrent.{Callable, ConcurrentHashMap, ScheduledFuture, TimeoutException, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Consumer
 
 import scala.collection.JavaConverters._
+import scala.util.control.NonFatal
 
 import org.apache.commons.lang3.StringUtils
 
@@ -45,9 +47,13 @@ class ApplicationHeartbeater(
     registeredShuffles: ConcurrentHashMap.KeySetView[Int, java.lang.Boolean],
     cancelAllActiveStages: String => Unit,
     clientMetrics: () => util.Map[String, ClientMetric] =
-      () => java.util.Collections.emptyMap[String, ClientMetric]()) extends Logging {
+      () => java.util.Collections.emptyMap[String, ClientMetric](),
+    healthCallback: (HeartbeatFromApplicationResponse, Long, Map[String, java.lang.Long]) => Unit =
+      (_, _, _) => ()) extends Logging {
 
   private var stopped = false
+  private val lastSuccessHeartbeatMs = new AtomicLong(0L)
+  @volatile private var lastShuffleFallbackDelta: Map[String, java.lang.Long] = Map.empty
   private val reviseLostShuffles = conf.reviseLostShufflesEnabled
   private val finalHeartbeatTimeoutMs = conf.clientMetricsFinalHeartbeatTimeoutMs
   private val appMetricLabels: util.Map[String, String] =
@@ -88,6 +94,14 @@ class ApplicationHeartbeater(
         override def run(): Unit = {
           try {
             val response = sendHeartbeat()
+            if (response != null && response.statusCode == StatusCode.SUCCESS) {
+              lastSuccessHeartbeatMs.set(System.currentTimeMillis())
+            }
+            try {
+              healthCallback(response, lastSuccessHeartbeatMs.get(), lastShuffleFallbackDelta)
+            } catch {
+              case NonFatal(e) => logWarning("Failed to run application health callback.", e)
+            }
             if (response.statusCode == StatusCode.SUCCESS) {
               logDebug("Successfully send app heartbeat.")
               workerStatusTracker.handleHeartbeatResponse(response)
@@ -141,6 +155,7 @@ class ApplicationHeartbeater(
         tmpApplicationCount,
         tmpShuffleFallbackCounts,
         tmpApplicationFallbackCounts)) = shuffleMetrics()
+    lastShuffleFallbackDelta = tmpShuffleFallbackCounts
     logInfo("Send app heartbeat with " +
       s"written: ${Utils.bytesToString(tmpTotalWritten)}, file count: $tmpTotalFileCount, " +
       s"shuffle count: $tmpShuffleCount, shuffle fallback counts: $tmpShuffleFallbackCounts, " +

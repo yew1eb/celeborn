@@ -96,6 +96,13 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
       any(classOf[ShuffleCommittedInfo]),
       any(),
       anyBoolean())
+    doCallRealMethod().when(lifecycleManager).onShuffleCommitted(
+      anyInt(),
+      anyLong(),
+      any(classOf[ShuffleCommittedInfo]),
+      any(),
+      anyBoolean(),
+      anyInt())
     val observations = ArrayBuffer.empty[(Int, Long, Long, Long, Int, Int, Boolean)]
     lifecycleManager.registerShuffleCommitListener((id, elapsed, files, bytes, min, max, lost) =>
       observations += ((id, elapsed, files, bytes, min, max, lost)))

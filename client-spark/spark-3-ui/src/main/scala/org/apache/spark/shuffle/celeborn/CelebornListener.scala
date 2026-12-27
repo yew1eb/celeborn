@@ -27,10 +27,12 @@ import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.Status.MAX_RETAINED_STAGES
 import org.apache.spark.scheduler._
+import org.apache.spark.shuffle.celeborn.ui.SparkUiCompat
 import org.apache.spark.util.Utils
 import org.apache.spark.util.kvstore.{KVIndex, KVStore}
 
 import org.apache.celeborn.client.listener.ShuffleMappingListener.FetchStatus
+import org.apache.celeborn.client.listener.ShuffleMappingReason
 
 /**
  * Collects Celeborn shuffle metrics into the Spark KVStore for live UI and
@@ -55,6 +57,7 @@ private[celeborn] class CelebornListener(
   private val totalReadBytes = new AtomicLong(0L)
   private val totalFetchWaitTimeMs = new AtomicLong(0L)
   private val totalTaskDurationMs = new AtomicLong(0L)
+  private val totalShuffleTaskDurationMs = new AtomicLong(0L)
   // Total bytes pushed before compression, for the compression ratio.
   private val totalUncompressedWriteBytes = new AtomicLong(0L)
   // Total bytes pushed after compression, from the same MapperEnd reports, so the
@@ -66,16 +69,41 @@ private[celeborn] class CelebornListener(
 
   // Bound the retained shuffles like Spark bounds its retained stages.
   private val retainedShuffles = conf.get(MAX_RETAINED_STAGES)
-  // Only accessed from the listener bus thread.
+  // Only accessed from the listener bus thread (or after replay finishes).
   private var assignedShuffles = 0L
   private var lastObservedStageOrder = 0L
   private var commitSequence = 0L
+  private var writeStatSequence = 0L
+  private var reviveSequence = 0L
+  private var perfSequence = 0L
   private val workerShuffles = mutable.HashMap[String, Int]()
   private val workerSlots = mutable.HashMap[String, Int]()
   // worker -> revive cause -> revived partitions.
   private val workerRevives = mutable.HashMap[String, mutable.HashMap[String, Int]]()
   private val unreferencedRegistrations = mutable.LinkedHashSet.empty[Int]
   private val unreferencedShuffleStatuses = mutable.LinkedHashSet.empty[(Int, Int)]
+
+  // Distinct Spark shuffle IDs observed falling back to Spark (bounded).
+  private val fallbackShuffleIds = mutable.LinkedHashSet.empty[Int]
+  private val maxFallbackIdsTracked = math.max(retainedShuffles.toLong * 10L, 10000L).toInt
+
+  // Legacy per-mapper metrics events (event logs written before batched write stats).
+  private val legacyShuffleWriteTotals = mutable.HashMap.empty[Int, (Long, Long, Long)]
+  private val physicalToAppShuffleCache = mutable.HashMap.empty[Int, Int]
+  private val maxPhysicalCacheSize = math.max(retainedShuffles.toLong * 4L, 20000L).toInt
+
+  // Active slot reservations by physical shuffle id, to maintain ActiveWorkerSlotsUIData.
+  private val activeShuffleWorkerSlots = mutable.LinkedHashMap.empty[Int, Map[String, Int]]
+  private val activeSlotsByWorker = mutable.HashMap.empty[String, Int]
+
+  private val relatedSparkPropertyKeys = Set(
+    "spark.shuffle.manager",
+    "spark.shuffle.service.enabled",
+    "spark.serializer",
+    "spark.sql.adaptive.enabled",
+    "spark.sql.adaptive.localShuffleReader.enabled",
+    "spark.plugins",
+    "spark.plugins.defaultList")
 
   def register(sc: org.apache.spark.SparkContext): Unit = {
     sc.addSparkListener(this)
@@ -88,11 +116,19 @@ private[celeborn] class CelebornListener(
     }
     Option(taskEnd.taskMetrics).foreach { metrics =>
       // Count every attempt regardless of its end reason, like AppStatusListener.
-      totalWriteBytes.addAndGet(metrics.shuffleWriteMetrics.bytesWritten)
-      totalWriteTimeNs.addAndGet(metrics.shuffleWriteMetrics.writeTime)
-      totalReadBytes.addAndGet(metrics.shuffleReadMetrics.totalBytesRead)
-      totalFetchWaitTimeMs.addAndGet(metrics.shuffleReadMetrics.fetchWaitTime)
-      totalTaskDurationMs.addAndGet(taskEnd.taskInfo.duration)
+      val writeBytes = metrics.shuffleWriteMetrics.bytesWritten
+      val writeTimeNs = metrics.shuffleWriteMetrics.writeTime
+      val readBytes = metrics.shuffleReadMetrics.totalBytesRead
+      val fetchWaitMs = metrics.shuffleReadMetrics.fetchWaitTime
+      val durationMs = taskEnd.taskInfo.duration
+      totalWriteBytes.addAndGet(writeBytes)
+      totalWriteTimeNs.addAndGet(writeTimeNs)
+      totalReadBytes.addAndGet(readBytes)
+      totalFetchWaitTimeMs.addAndGet(fetchWaitMs)
+      totalTaskDurationMs.addAndGet(durationMs)
+      if (writeBytes != 0L || readBytes != 0L || writeTimeNs != 0L || fetchWaitMs != 0L) {
+        totalShuffleTaskDurationMs.addAndGet(durationMs)
+      }
     }
     mayUpdate()
   }
@@ -100,22 +136,57 @@ private[celeborn] class CelebornListener(
   override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
     case e: CelebornBuildInfoEvent =>
       // Receiving the event also proves the application loaded the plugin.
-      kvstore.write(new CelebornBuildInfoUIData(Seq(
+      val baseInfo = Seq(
         "Version" -> e.version,
         "Commit Id" -> e.commitId,
-        "Revision" -> e.revision)))
+        "Revision" -> e.revision)
+      val extraInfo =
+        e.builtSparkVersion.toSeq.map(v => "Built Spark Version" -> v) ++
+          e.shuffleManagerClass.toSeq.map(c => "Shuffle Manager" -> c)
+      kvstore.write(new CelebornBuildInfoUIData(baseInfo ++ extraInfo))
       if (!pluginEnabled) {
         pluginEnabled = true
         kvstore.write(new CelebornExtensionEnabledUIData())
       }
     case e: CelebornMapperMetricsEvent =>
+      // Legacy event format retained for replaying logs written by older clients.
       if (pluginEnabled) {
         totalUncompressedWriteBytes.addAndGet(e.getUncompressedBytesWritten)
         totalCompressedWriteBytes.addAndGet(e.getCompressedBytesWritten)
+        onLegacyShuffleMapperMetric(
+          e.getShuffleId,
+          e.getUncompressedBytesWritten,
+          e.getCompressedBytesWritten)
         mayUpdate()
+      }
+    case e: CelebornShuffleWriteStatsBatchEvent if pluginEnabled =>
+      e.items.foreach { item =>
+        val appId =
+          if (item.appShuffleId == Int.MinValue) appShuffleIdForPhysical(item.shuffleId)
+          else item.appShuffleId
+        upsertWriteStats(
+          item.shuffleId,
+          appId,
+          item.uncompressedBytes,
+          item.compressedBytes,
+          item.reportedMappers)
+      }
+      if (e.items.nonEmpty) {
+        trimShuffles(
+          classOf[ShuffleWriteStatsUIData],
+          ShuffleWriteStatsUIData.UPDATE_ORDER)(_.id)
       }
     case e: CelebornRegisteredShuffleEvent if pluginEnabled =>
       writeRegistration(e)
+      if (e.fallback) {
+        fallbackShuffleIds.synchronized {
+          fallbackShuffleIds.add(e.appShuffleId)
+          while (fallbackShuffleIds.size > maxFallbackIdsTracked) {
+            fallbackShuffleIds.remove(fallbackShuffleIds.head)
+          }
+        }
+        mayUpdate()
+      }
       if (!hasRegistrationReference(e.appShuffleId)) {
         unreferencedRegistrations.add(e.appShuffleId)
         if (unreferencedRegistrations.size > retainedShuffles) {
@@ -127,10 +198,19 @@ private[celeborn] class CelebornListener(
     case e: CelebornShuffleStageEvent if pluginEnabled =>
       onShuffleStage(e)
     case e: CelebornShuffleFetchStatusEvent if pluginEnabled =>
-      updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, e.status, e.fromReducerResponse)
+      updateShuffleFetchStatus(
+        e.appShuffleId,
+        e.shuffleId,
+        e.status,
+        e.fromReducerResponse,
+        e.reason)
+      if (e.status == FetchStatus.UNAVAILABLE) {
+        releaseActiveSlots(e.shuffleId)
+      }
     case e: CelebornShuffleInvalidatedEvent if pluginEnabled =>
       updateShuffleFetchStatus(e.appShuffleId, e.shuffleId, FetchStatus.UNAVAILABLE)
-    case e: CelebornShuffleAssignmentEvent => onShuffleAssignment(e)
+      releaseActiveSlots(e.shuffleId)
+    case e: CelebornShuffleAssignmentEvent if pluginEnabled => onShuffleAssignment(e)
     case e: CelebornShuffleCommitEvent if pluginEnabled =>
       commitSequence += 1
       kvstore.write(ShuffleCommitUIData(
@@ -141,11 +221,43 @@ private[celeborn] class CelebornListener(
         e.bytes,
         e.minEpoch,
         e.maxEpoch,
-        commitSequence))
+        commitSequence,
+        e.appShuffleId,
+        e.primaryFiles,
+        e.replicaFiles,
+        e.failedPrimaryFiles,
+        e.failedReplicaFiles,
+        e.commitRetryTimes,
+        e.failedWorkers,
+        e.partitionSizeThresholdBytes,
+        e.storageTypeCounts))
       trimShuffles(classOf[ShuffleCommitUIData], ShuffleCommitUIData.COMPLETION_ORDER)(_.id)
     // Persists an empty record, which tells no revives apart from unreported revives.
-    case _: CelebornPartitionReviveReportingEvent => onPartitionRevive(Map.empty)
-    case e: CelebornPartitionReviveEvent => onPartitionRevive(e.workerRevives)
+    case _: CelebornPartitionReviveReportingEvent if pluginEnabled =>
+      onPartitionRevive(Map.empty)
+    case e: CelebornPartitionReviveEvent if pluginEnabled =>
+      onPartitionRevive(e.workerRevives)
+      recordShuffleRevive(e.shuffleId, e.appShuffleId, e.workerRevives)
+    case e: CelebornHealthSnapshotEvent if pluginEnabled =>
+      kvstore.write(CelebornHealthUIData(
+        e.timestampMs,
+        e.lastSuccessHeartbeatMs,
+        e.heartbeatStatus,
+        e.quotaAvailable,
+        e.quotaReason,
+        e.allocatedWorkerCount,
+        e.excludedWorkerCount,
+        e.shuttingWorkerCount,
+        e.registeredShufflesOnMaster,
+        e.excludedWorkerReasons,
+        e.excludedWorkerTimestampsMs,
+        e.shuttingWorkers,
+        e.fallbackTotals,
+        e.heartbeatIntervalMs))
+    case e: CelebornEffectiveConfEvent if pluginEnabled =>
+      kvstore.write(CelebornEffectiveConfUIData(e.info, e.defaults))
+    case e: CelebornShufflePerfBatchEvent if pluginEnabled =>
+      onShufflePerfBatch(e)
     case _ =>
   }
 
@@ -174,10 +286,11 @@ private[celeborn] class CelebornListener(
         return
       }
     }
-    val celebornProps = Utils.redact(
+    val celebornProps = SparkUiCompat.redactProperties(
       conf,
-      sparkProps.filter { case (k, _) => k.startsWith("spark.celeborn.") })
-      .sortBy(_._1)
+      sparkProps.filter { case (k, _) =>
+        k.startsWith("spark.celeborn.") || relatedSparkPropertyKeys.contains(k)
+      }).sortBy(_._1)
     if (celebornProps.nonEmpty) {
       kvstore.write(new CelebornPropertiesUIData(celebornProps.toList))
     }
@@ -208,6 +321,40 @@ private[celeborn] class CelebornListener(
       workerSlots(worker) = workerSlots.getOrElse(worker, 0) + numSlots
     }
     kvstore.write(WorkerSlotsUIData(assignedShuffles, workerShuffles.toMap, workerSlots.toMap))
+    updateActiveSlotsOnAssignment(event)
+  }
+
+  private def updateActiveSlotsOnAssignment(event: CelebornShuffleAssignmentEvent): Unit = {
+    activeShuffleWorkerSlots.remove(event.shuffleId).foreach { oldSlots =>
+      adjustActiveSlotsByWorker(oldSlots, -1)
+    }
+    if (event.workerSlots.nonEmpty) {
+      activeShuffleWorkerSlots.put(event.shuffleId, event.workerSlots)
+      adjustActiveSlotsByWorker(event.workerSlots, 1)
+      while (activeShuffleWorkerSlots.size > maxPhysicalCacheSize) {
+        val oldestKey = activeShuffleWorkerSlots.head._1
+        activeShuffleWorkerSlots.remove(oldestKey).foreach { oldSlots =>
+          adjustActiveSlotsByWorker(oldSlots, -1)
+        }
+      }
+    }
+    kvstore.write(ActiveWorkerSlotsUIData(activeSlotsByWorker.toMap))
+  }
+
+  private def releaseActiveSlots(physicalShuffleId: Int): Unit = {
+    activeShuffleWorkerSlots.remove(physicalShuffleId).foreach { slots =>
+      adjustActiveSlotsByWorker(slots, -1)
+      kvstore.write(ActiveWorkerSlotsUIData(activeSlotsByWorker.toMap))
+    }
+  }
+
+  private def adjustActiveSlotsByWorker(slots: Map[String, Int], sign: Int): Unit = {
+    slots.foreach { case (worker, numSlots) =>
+      val current = activeSlotsByWorker.getOrElse(worker, 0)
+      val next = math.max(0, current + sign * numSlots)
+      if (next == 0) activeSlotsByWorker.remove(worker)
+      else activeSlotsByWorker.put(worker, next)
+    }
   }
 
   // Written right away like shuffle assignments, since a revive can arrive after the last
@@ -220,6 +367,88 @@ private[celeborn] class CelebornListener(
     kvstore.write(WorkerRevivesUIData(workerRevives.map { case (worker, causes) =>
       worker -> causes.toMap
     }.toMap))
+  }
+
+  private def recordShuffleRevive(
+      shuffleId: Int,
+      appShuffleId: Int,
+      revives: Map[String, Map[String, Int]]): Unit = {
+    val total = revives.values.flatMap(_.values).sum
+    if (total <= 0L) return
+    val soft = revives.values.map(_.getOrElse("SOFT_SPLIT", 0)).sum
+    val hard = revives.values.map(_.getOrElse("HARD_SPLIT", 0)).sum
+    val previous = readRowByKey(classOf[ShuffleReviveUIData], shuffleId)
+    val mergedWorkers = mergeReviveMaps(
+      previous.map(_.workerRevives).getOrElse(Map.empty),
+      revives)
+    reviveSequence += 1L
+    kvstore.write(ShuffleReviveUIData(
+      shuffleId,
+      appShuffleId,
+      previous.map(_.totalRevives).getOrElse(0L) + total.toLong,
+      previous.map(_.softSplits).getOrElse(0L) + soft.toLong,
+      previous.map(_.hardSplits).getOrElse(0L) + hard.toLong,
+      previous.map(_.otherFailures).getOrElse(0L) + (total - soft - hard).toLong,
+      mergedWorkers,
+      reviveSequence))
+    trimShuffles(classOf[ShuffleReviveUIData], ShuffleReviveUIData.REVIVE_ORDER)(_.id)
+  }
+
+  private def mergeReviveMaps(
+      a: Map[String, Map[String, Int]],
+      b: Map[String, Map[String, Int]]): Map[String, Map[String, Int]] = {
+    (a.keySet ++ b.keySet).map { worker =>
+      val left = a.getOrElse(worker, Map.empty)
+      val right = b.getOrElse(worker, Map.empty)
+      val mergedCauses = (left.keySet ++ right.keySet).map { cause =>
+        cause -> (left.getOrElse(cause, 0) + right.getOrElse(cause, 0))
+      }.toMap
+      worker -> mergedCauses
+    }.toMap
+  }
+
+  private def onLegacyShuffleMapperMetric(shuffleId: Int, uBytes: Long, cBytes: Long): Unit = {
+    val next = legacyShuffleWriteTotals.get(shuffleId) match {
+      case Some((u, c, n)) => (u + uBytes, c + cBytes, n + 1L)
+      case None => (uBytes, cBytes, 1L)
+    }
+    legacyShuffleWriteTotals.put(shuffleId, next)
+    upsertWriteStats(shuffleId, appShuffleIdForPhysical(shuffleId), next._1, next._2, next._3)
+    trimShuffles(classOf[ShuffleWriteStatsUIData], ShuffleWriteStatsUIData.UPDATE_ORDER)(_.id)
+  }
+
+  private def upsertWriteStats(
+      shuffleId: Int,
+      appShuffleId: Int,
+      uBytes: Long,
+      cBytes: Long,
+      mappers: Long): Unit = {
+    writeStatSequence += 1L
+    kvstore.write(ShuffleWriteStatsUIData(
+      shuffleId,
+      appShuffleId,
+      uBytes,
+      cBytes,
+      mappers,
+      writeStatSequence))
+  }
+
+  private def appShuffleIdForPhysical(physicalShuffleId: Int): Int = {
+    if (physicalToAppShuffleCache.size > maxPhysicalCacheSize) {
+      physicalToAppShuffleCache.clear()
+    }
+    physicalToAppShuffleCache.getOrElseUpdate(
+      physicalShuffleId, {
+        shuffleAssignment(physicalShuffleId).map(_.appShuffleId).getOrElse {
+          val rows = kvstore.view(classOf[ShuffleStageUIData])
+            .index(ShuffleStageUIData.PHYSICAL_SHUFFLE_ID)
+            .first(physicalShuffleId).last(physicalShuffleId).max(1L)
+          val found = Utils.tryWithResource(rows.closeableIterator()) { iter =>
+            if (iter.hasNext) Some(iter.next().appShuffleId) else None
+          }
+          found.getOrElse(physicalShuffleId)
+        }
+      })
   }
 
   private def writeRegistration(e: CelebornRegisteredShuffleEvent): Unit = {
@@ -267,29 +496,75 @@ private[celeborn] class CelebornListener(
       appShuffleId: Int,
       shuffleId: Int,
       status: FetchStatus,
-      fromReducerResponse: Boolean = false): Unit = {
-    val row = ShuffleFetchStatusUIData(appShuffleId, shuffleId, status, fromReducerResponse)
+      fromReducerResponse: Boolean = false,
+      reason: String = ""): Unit = {
     val previous =
-      try {
-        Some(kvstore.read(classOf[ShuffleFetchStatusUIData], row.id))
-      } catch {
-        case _: NoSuchElementException => None
+      readRowByKey(classOf[ShuffleFetchStatusUIData], Array(appShuffleId, shuffleId))
+    val isNormalRetire = status == FetchStatus.UNAVAILABLE &&
+      reason == ShuffleMappingReason.NORMAL_UNREGISTER
+    val isRerunReplace = status == FetchStatus.UNAVAILABLE &&
+      reason == ShuffleMappingReason.STAGE_RERUN_REPLACE
+
+    val candidate: ShuffleFetchStatusUIData =
+      if (isNormalRetire || isRerunReplace) {
+        previous match {
+          case Some(old) =>
+            // Retiring a mapping is a normal lifecycle step: keep failure/data-loss status visible.
+            val nextReason =
+              if (old.status == FetchStatus.SHUFFLE_DATA_LOST) old.reason
+              else if (isRerunReplace && old.status == FetchStatus.UNAVAILABLE &&
+                old.reason == ShuffleMappingReason.FETCH_FAILURE) old.reason
+              else reason
+            old.copy(retired = true, reason = nextReason)
+          case None =>
+            val baseStatus = if (isRerunReplace) FetchStatus.UNAVAILABLE else FetchStatus.AVAILABLE
+            ShuffleFetchStatusUIData(
+              appShuffleId,
+              shuffleId,
+              baseStatus,
+              fromReducerResponse,
+              reason,
+              true)
+        }
+      } else {
+        previous match {
+          case Some(old) =>
+            val readReportedLoss =
+              old.status == FetchStatus.SHUFFLE_DATA_LOST && old.fromReducerResponse
+            val advance = status match {
+              case FetchStatus.PENDING => false
+              case FetchStatus.AVAILABLE =>
+                old.status == FetchStatus.PENDING || (readReportedLoss && fromReducerResponse)
+              case FetchStatus.SHUFFLE_DATA_LOST =>
+                old.status == FetchStatus.PENDING || old.status == FetchStatus.AVAILABLE ||
+                  (readReportedLoss && !fromReducerResponse)
+              case FetchStatus.UNAVAILABLE => old.status != FetchStatus.UNAVAILABLE
+            }
+            if (advance) {
+              ShuffleFetchStatusUIData(
+                appShuffleId,
+                shuffleId,
+                status,
+                fromReducerResponse,
+                if (reason.nonEmpty) reason else old.reason,
+                old.retired)
+            } else {
+              old
+            }
+          case None =>
+            ShuffleFetchStatusUIData(
+              appShuffleId,
+              shuffleId,
+              status,
+              fromReducerResponse,
+              reason,
+              false)
+        }
       }
-    val changed = previous.forall { old =>
-      val readReportedLoss = old.status == FetchStatus.SHUFFLE_DATA_LOST && old.fromReducerResponse
-      status match {
-        case FetchStatus.PENDING => false
-        case FetchStatus.AVAILABLE =>
-          old.status == FetchStatus.PENDING ||
-            (readReportedLoss && fromReducerResponse)
-        case FetchStatus.SHUFFLE_DATA_LOST =>
-          old.status == FetchStatus.PENDING || old.status == FetchStatus.AVAILABLE ||
-            (readReportedLoss && !fromReducerResponse)
-        case FetchStatus.UNAVAILABLE => old.status != FetchStatus.UNAVAILABLE
-      }
-    }
+
+    val changed = !previous.contains(candidate)
     if (changed) {
-      kvstore.write(row)
+      kvstore.write(candidate)
     }
     // Status events can arrive before their stage or assignment events.
     if (previous.isEmpty && !hasShuffleReference(appShuffleId, shuffleId)) {
@@ -299,6 +574,14 @@ private[celeborn] class CelebornListener(
         unreferencedShuffleStatuses.remove(oldest)
         kvstore.delete(classOf[ShuffleFetchStatusUIData], Array(oldest._1, oldest._2))
       }
+    }
+  }
+
+  private def readRowByKey[T](cls: Class[T], key: Any): Option[T] = {
+    try {
+      Some(kvstore.read(cls, key))
+    } catch {
+      case _: NoSuchElementException => None
     }
   }
 
@@ -360,6 +643,71 @@ private[celeborn] class CelebornListener(
     }
   }
 
+  private def onShufflePerfBatch(e: CelebornShufflePerfBatchEvent): Unit = {
+    try {
+      kvstore.write(ShufflePerfMetaUIData(e.collectionEnabled))
+      if (!e.collectionEnabled) return
+      // Totals are cumulative snapshots and are never evicted by per-shuffle row retention.
+      kvstore.write(ShuffleWriteTimingTotalsUIData(e.writeTotals))
+      kvstore.write(ShuffleReadTimingTotalsUIData(e.readTotals))
+      e.writeItems.foreach { item =>
+        perfSequence += 1L
+        val appShuffleId =
+          if (item.appShuffleId == Int.MinValue) appShuffleIdForPhysical(item.shuffleId)
+          else item.appShuffleId
+        kvstore.write(ShufflePerfWriteUIData(
+          item.shuffleId,
+          appShuffleId,
+          item.totals,
+          perfSequence))
+      }
+      e.readItems.foreach { item =>
+        perfSequence += 1L
+        kvstore.write(ShufflePerfReadUIData(
+          item.shuffleId,
+          item.appShuffleId,
+          item.readBytes,
+          item.chunkCount,
+          item.chunkWaitTimeNs,
+          item.decompressTimeNs,
+          item.copyTimeNs,
+          perfSequence))
+      }
+      e.pushWorkers.foreach { w =>
+        kvstore.write(WorkerPushCostUIData(
+          w.workerId,
+          w.pushCount,
+          w.pushBytes,
+          w.totalPushRttNs,
+          w.failureCount,
+          w.lastFailureReason,
+          w.primaryCongestedCount,
+          w.replicaCongestedCount))
+      }
+      e.fetchWorkers.foreach { w =>
+        kvstore.write(WorkerFetchCostUIData(
+          w.workerId,
+          w.chunkCount,
+          w.fetchBytes,
+          w.totalRttNs,
+          w.maxRttNs))
+      }
+      if (e.writeItems.nonEmpty) {
+        trimShuffles(
+          classOf[ShufflePerfWriteUIData],
+          ShufflePerfWriteUIData.UPDATE_ORDER)(_.id)
+      }
+      if (e.readItems.nonEmpty) {
+        trimShuffles(
+          classOf[ShufflePerfReadUIData],
+          ShufflePerfReadUIData.UPDATE_ORDER)(_.id)
+      }
+    } catch {
+      case e: Exception =>
+        logWarning("Failed to write Celeborn shuffle perf snapshot to KVStore", e)
+    }
+  }
+
   private def trimShuffles[T](
       uiDataClass: Class[T],
       index: String = KVIndex.NATURAL_INDEX_NAME)(key: T => Any): List[T] = {
@@ -401,6 +749,7 @@ private[celeborn] class CelebornListener(
       return
     }
     try {
+      val fallbackCount = fallbackShuffleIds.synchronized(fallbackShuffleIds.size.toLong)
       kvstore.write(AggregatedTaskInfoUIData(
         totalWriteBytes.get(),
         TimeUnit.NANOSECONDS.toMillis(totalWriteTimeNs.get()),
@@ -408,7 +757,9 @@ private[celeborn] class CelebornListener(
         totalFetchWaitTimeMs.get(),
         totalTaskDurationMs.get(),
         totalUncompressedWriteBytes.get(),
-        totalCompressedWriteBytes.get()))
+        totalCompressedWriteBytes.get(),
+        totalShuffleTaskDurationMs.get(),
+        fallbackCount))
     } catch {
       case e: Exception =>
         logWarning("Failed to flush CelebornListener aggregations", e)
